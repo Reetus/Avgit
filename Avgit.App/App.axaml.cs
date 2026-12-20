@@ -40,6 +40,7 @@ public partial class App : Application
                 }
             };
             viewModel.ShowSettingsAction = () => window.ShowSettingsAsync();
+            viewModel.ShowSourcesAction = () => window.ShowSourcesAsync();
 
             desktop.MainWindow = window;
             desktop.ShutdownMode = ShutdownMode.OnMainWindowClose;

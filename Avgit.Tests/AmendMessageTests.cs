@@ -129,6 +129,7 @@ public class AmendMessageTests
         public Task<string?> PickSaveFileAsync(string title, string defaultName) => _inner.PickSaveFileAsync(title, defaultName);
         public Task ShowTextAsync(string title, string text) => _inner.ShowTextAsync(title, text);
         public Task<string?> PromptAsync(string title, string label, string initial = "") => _inner.PromptAsync(title, label, initial);
+        public Task<string?> PromptSecretAsync(string title, string label) => _inner.PromptSecretAsync(title, label);
         public Task<(string? Value, bool Flag)?> PromptWithCheckBoxAsync(string title, string label, string initial,
             string checkLabel, bool checkDefault = false)
             => _inner.PromptWithCheckBoxAsync(title, label, initial, checkLabel, checkDefault);

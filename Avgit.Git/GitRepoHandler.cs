@@ -11,13 +11,24 @@ namespace Avgit.Git;
 /// argument lists and parses its machine-readable output, so no native Git
 /// library is required.
 /// </summary>
-public sealed partial class GitRepoHandler(string executablePath = "git") : IGitEngine
+public sealed partial class GitRepoHandler : IGitEngine
 {
     private const char UnitSeparator = '\x1e';
     private const string LogFormat = "%H%x1e%h%x1e%P%x1e%ci%x1e%cn <%ce>%x1e%an <%ae>%x1e%d%x1e%s";
     private readonly Lock _errorLock = new();
 
-    public string ExecutablePath { get; set; } = executablePath;
+    public GitRepoHandler(string executablePath = "git") : this(new LocalGitHost(), executablePath)
+    {
+    }
+
+    public GitRepoHandler(IGitHost host, string executablePath = "git")
+    {
+        Host = host;
+        ExecutablePath = executablePath;
+    }
+
+    public IGitHost Host { get; }
+    public string ExecutablePath { get; set; }
     public string? SshCommand { get; set; }
     public string? CredentialHelper { get; set; }
     public string? LastError
@@ -61,7 +72,7 @@ public sealed partial class GitRepoHandler(string executablePath = "git") : IGit
 
     private Task<ProcessResult> RunCoreAsync(string path, IReadOnlyList<string> arguments, string? standardInput,
         IReadOnlyDictionary<string, string>? extraEnvironment, CancellationToken cancellationToken)
-        => ProcessRunner.RunAsync(ExecutablePath, path, BuildArguments(arguments), standardInput,
+        => Host.RunAsync(ExecutablePath, path, BuildArguments(arguments), standardInput,
             BuildEnvironment(extraEnvironment), cancellationToken);
 
     private List<string> BuildArguments(IReadOnlyList<string> arguments)
@@ -79,7 +90,9 @@ public sealed partial class GitRepoHandler(string executablePath = "git") : IGit
 
     private void AddCredentialHelper(List<string> args)
     {
-        if (string.IsNullOrWhiteSpace(CredentialHelper))
+        // Local settings describe the local git installation. A remote host uses
+        // its own git config, credential helper and SSH client.
+        if (Host.IsRemote || string.IsNullOrWhiteSpace(CredentialHelper))
         {
             return;
         }
@@ -90,6 +103,11 @@ public sealed partial class GitRepoHandler(string executablePath = "git") : IGit
 
     private Dictionary<string, string>? BuildEnvironment(IReadOnlyDictionary<string, string>? extra)
     {
+        if (Host.IsRemote)
+        {
+            return extra is null ? null : new Dictionary<string, string>(extra, StringComparer.Ordinal);
+        }
+
         if (string.IsNullOrWhiteSpace(SshCommand) && extra is null)
         {
             return null;
@@ -144,20 +162,27 @@ public sealed partial class GitRepoHandler(string executablePath = "git") : IGit
         return snapshot;
     }
 
-    private static ChangedFile CreateRecord(string repoPath, string filePath, string? oldPath, ChangeArea area,
+    private ChangedFile CreateRecord(string repoPath, string filePath, string? oldPath, ChangeArea area,
         PathState status, PathState indexStatus, PathState workTreeStatus)
     {
         return new ChangedFile
         {
             Area = area,
             RelativePath = filePath,
-            FileName = Path.GetFileName(filePath),
-            FullPath = Path.Combine(repoPath, filePath.Replace('/', Path.DirectorySeparatorChar)),
+            FileName = GitFileName(filePath),
+            FullPath = Host.CombinePath(repoPath, filePath),
             Status = status,
             IndexStatus = indexStatus,
             WorkTreeStatus = workTreeStatus,
             OldPath = oldPath
         };
+    }
+
+    internal static string GitFileName(string filePath)
+    {
+        var trimmed = filePath.TrimEnd('/');
+        var slash = trimmed.LastIndexOf('/');
+        return slash >= 0 ? trimmed[(slash + 1)..] : trimmed;
     }
 
     public async Task<IReadOnlyList<HistoryRow>> GetLogAsync(string path, HistoryFilter query, CancellationToken cancellationToken = default)
@@ -302,7 +327,7 @@ public sealed partial class GitRepoHandler(string executablePath = "git") : IGit
             return list;
         }
 
-        return ParseNameStatus(path, diff.Output);
+        return ParseNameStatus(path, diff.Output, Host.CombinePath);
     }
 
     public async Task<IReadOnlyList<ChangedFile>> GetRangeChangesAsync(string path, string fromRevision, string toRevision, CancellationToken cancellationToken = default)
@@ -314,7 +339,7 @@ public sealed partial class GitRepoHandler(string executablePath = "git") : IGit
             return [];
         }
 
-        return ParseNameStatus(path, result.Output);
+        return ParseNameStatus(path, result.Output, Host.CombinePath);
     }
 
     public async Task<IReadOnlyList<ChangedFile>> GetStashChangesAsync(string path, string stash, CancellationToken cancellationToken = default)
@@ -330,7 +355,7 @@ public sealed partial class GitRepoHandler(string executablePath = "git") : IGit
             return [];
         }
 
-        List<ChangedFile> files = ParseNameStatus(path, result.Output);
+        List<ChangedFile> files = ParseNameStatus(path, result.Output, Host.CombinePath);
         if (untracked.Success)
         {
             var untrackedPaths = untracked.Output.Split('\0', StringSplitOptions.RemoveEmptyEntries).ToHashSet(StringComparer.Ordinal);
@@ -380,15 +405,46 @@ public sealed partial class GitRepoHandler(string executablePath = "git") : IGit
     {
         // --filters gives the checked-out form, so Git LFS pointers become their real
         // content. It fails when a required filter is missing; fall back to the raw blob.
-        BinaryProcessResult result = await ProcessRunner.RunBytesAsync(ExecutablePath, path,
+        BinaryProcessResult result = await Host.RunBytesAsync(ExecutablePath, path,
             BuildArguments(["cat-file", "--filters", objectSpec]), maxBytes, BuildEnvironment(null), cancellationToken).ConfigureAwait(false);
         if (result.Success || result.TooLarge || result.Cancelled)
         {
             return result;
         }
 
-        return await ProcessRunner.RunBytesAsync(ExecutablePath, path,
+        return await Host.RunBytesAsync(ExecutablePath, path,
             BuildArguments(["cat-file", "blob", objectSpec]), maxBytes, BuildEnvironment(null), cancellationToken).ConfigureAwait(false);
+    }
+
+    private const int SyntheticDiffMaxBytes = 2 * 1024 * 1024;
+
+    private async Task<string> CreateUntrackedDiffAsync(string relativePath, string absolutePath,
+        CancellationToken cancellationToken)
+    {
+        if (!Host.IsRemote)
+        {
+            return SyntheticDiff.ForUntrackedFile(relativePath, absolutePath);
+        }
+
+        HostFileResult file = await Host.ReadFileAsync(absolutePath, SyntheticDiffMaxBytes, cancellationToken).ConfigureAwait(false);
+        if (file.Data is null)
+        {
+            return SyntheticDiff.ForUntrackedFileContent(relativePath, [], truncated: false);
+        }
+
+        return SyntheticDiff.ForUntrackedFileContent(relativePath, file.Data, file.TooLarge);
+    }
+
+    private async Task<FileDiff> CreateContentDiffAsync(string relativePath, string absolutePath, DiffSetup environment,
+        CancellationToken cancellationToken)
+    {
+        if (!Host.IsRemote)
+        {
+            return SyntheticDiff.CreateContentFile(relativePath, absolutePath, environment);
+        }
+
+        HostFileResult file = await Host.ReadFileAsync(absolutePath, SyntheticDiffMaxBytes, cancellationToken).ConfigureAwait(false);
+        return SyntheticDiff.CreateContentFile(relativePath, file.Data, environment, truncatedFile: file.TooLarge);
     }
 
     public async Task<string> GetDiffAsync(string path, DiffSpec request, CancellationToken cancellationToken = default)
@@ -406,8 +462,8 @@ public sealed partial class GitRepoHandler(string executablePath = "git") : IGit
                         ProcessResult tracked = await GitAsync(path, cancellationToken, "ls-files", "--error-unmatch", "--", files[0]).ConfigureAwait(false);
                         if (!tracked.Success)
                         {
-                            var abs = Path.Combine(path, files[0].Replace('/', Path.DirectorySeparatorChar));
-                            return SyntheticDiff.ForUntrackedFile(files[0], abs);
+                            var abs = Host.CombinePath(path, files[0]);
+                            return await CreateUntrackedDiffAsync(files[0], abs, cancellationToken).ConfigureAwait(false);
                         }
                     }
 
@@ -532,8 +588,9 @@ public sealed partial class GitRepoHandler(string executablePath = "git") : IGit
             case DiffRequestKind.FileContent:
                 {
                     var rel = request.FilePath ?? files.FirstOrDefault() ?? string.Empty;
-                    var abs = Path.Combine(path, rel.Replace('/', Path.DirectorySeparatorChar));
-                    FileDiff file = SyntheticDiff.CreateContentFile(rel, abs, new DiffSetup { Subject = DiffSubject.PendingFiles });
+                    var abs = Host.CombinePath(path, rel);
+                    FileDiff file = await CreateContentDiffAsync(rel, abs, new DiffSetup { Subject = DiffSubject.PendingFiles }, cancellationToken)
+                        .ConfigureAwait(false);
                     return PatchBuilder.CreatePatchFromFile(file);
                 }
             case DiffRequestKind.Stash:
@@ -640,7 +697,7 @@ public sealed partial class GitRepoHandler(string executablePath = "git") : IGit
         foreach (ChangedFile file in files)
         {
             var rel = file.RelativePath;
-            var abs = Path.Combine(path, rel.Replace('/', Path.DirectorySeparatorChar));
+            var abs = Host.CombinePath(path, rel);
 
             if (file.Status == PathState.Conflicted)
             {
@@ -650,7 +707,8 @@ public sealed partial class GitRepoHandler(string executablePath = "git") : IGit
 
             if (file.Status == PathState.Untracked)
             {
-                if (!TryDelete(abs))
+                ProcessResult delete = await Host.DeleteAsync(abs, cancellationToken).ConfigureAwait(false);
+                if (!delete.Success)
                 {
                     firstFailure ??= new ProcessResult(-1, string.Empty, string.Format(GitStrings.Discard_CouldNotDelete, rel));
                 }
@@ -666,7 +724,8 @@ public sealed partial class GitRepoHandler(string executablePath = "git") : IGit
                     firstFailure ??= remove;
                     continue;
                 }
-                if (!TryDelete(abs))
+                ProcessResult delete = await Host.DeleteAsync(abs, cancellationToken).ConfigureAwait(false);
+                if (!delete.Success)
                 {
                     firstFailure ??= new ProcessResult(-1, string.Empty, string.Format(GitStrings.Discard_CouldNotDelete, rel));
                 }
@@ -710,27 +769,6 @@ public sealed partial class GitRepoHandler(string executablePath = "git") : IGit
         }
 
         return firstFailure ?? last ?? new ProcessResult(0, string.Empty, string.Empty);
-    }
-
-    private static bool TryDelete(string absolutePath)
-    {
-        try
-        {
-            if (File.Exists(absolutePath))
-            {
-                File.Delete(absolutePath);
-            }
-            else if (Directory.Exists(absolutePath))
-            {
-                Directory.Delete(absolutePath, recursive: true);
-            }
-
-            return true;
-        }
-        catch
-        {
-            return false;
-        }
     }
 
     public async Task<ProcessResult> ApplyPatchAsync(string path, string patch, bool cached, bool reverse, bool allowFuzzy = true, CancellationToken cancellationToken = default)
@@ -1224,7 +1262,14 @@ public sealed partial class GitRepoHandler(string executablePath = "git") : IGit
         }
 
         var template = config.Output.Trim();
-        if (template.StartsWith("~/", StringComparison.Ordinal))
+        if (Host.IsRemote)
+        {
+            if (!Host.IsPathRooted(template))
+            {
+                template = Host.CombinePath(path, template);
+            }
+        }
+        else if (template.StartsWith("~/", StringComparison.Ordinal))
         {
             template = System.IO.Path.Combine(Environment.GetFolderPath(Environment.SpecialFolder.UserProfile),
                 template[2..]);
@@ -1236,7 +1281,7 @@ public sealed partial class GitRepoHandler(string executablePath = "git") : IGit
 
         try
         {
-            return File.Exists(template) ? await File.ReadAllTextAsync(template, cancellationToken).ConfigureAwait(false) : null;
+            return await Host.ReadTextFileAsync(template, cancellationToken).ConfigureAwait(false);
         }
         catch
         {
@@ -1263,23 +1308,25 @@ public sealed partial class GitRepoHandler(string executablePath = "git") : IGit
 
     public async Task<ProcessResult> AbortRebaseAsync(string path, CancellationToken cancellationToken = default)
     {
+        var gitDir = await ResolveGitDirAsync(path, cancellationToken).ConfigureAwait(false);
         ProcessResult result = await GitAsync(path, cancellationToken, "rebase", "--abort").ConfigureAwait(false);
-        ClearRebaseData(path);
+        await ClearRebaseDataAsync(gitDir, cancellationToken).ConfigureAwait(false);
         return result;
     }
 
     public async Task<ProcessResult> ContinueRebaseAsync(string path, CancellationToken cancellationToken = default)
     {
-        var dataDir = RebaseDataDir(path);
-        var messageDir = Path.Combine(dataDir, "messages");
-        var messageEditor = Path.Combine(dataDir, OperatingSystem.IsWindows() ? "message-editor.cmd" : "message-editor.sh");
+        var gitDir = await ResolveGitDirAsync(path, cancellationToken).ConfigureAwait(false);
+        var dataDir = Host.CombinePath(gitDir, "avgit-rebase");
+        var messageDir = Host.CombinePath(dataDir, "messages");
+        var messageEditor = Host.CombinePath(dataDir, Host.IsWindows ? "message-editor.cmd" : "message-editor.sh");
         Dictionary<string, string>? environment = null;
-        if (File.Exists(messageEditor))
+        if (await Host.FileExistsAsync(messageEditor, cancellationToken).ConfigureAwait(false))
         {
             environment = new Dictionary<string, string>
             {
                 ["AVGIT_MSG_DIR"] = messageDir,
-                ["AVGIT_GIT_DIR"] = GetGitDir(path),
+                ["AVGIT_GIT_DIR"] = gitDir,
                 ["GIT_EDITOR"] = '"' + messageEditor + '"'
             };
         }
@@ -1288,9 +1335,9 @@ public sealed partial class GitRepoHandler(string executablePath = "git") : IGit
             ? await GitAsync(path, cancellationToken, "rebase", "--continue").ConfigureAwait(false)
             : await GitWithEnvAsync(path, ["rebase", "--continue"], environment, cancellationToken).ConfigureAwait(false);
 
-        if (!IsRebaseInProgressAt(path))
+        if (!await IsRebaseInProgressAtAsync(gitDir, cancellationToken).ConfigureAwait(false))
         {
-            ClearRebaseData(path);
+            await ClearRebaseDataAsync(gitDir, cancellationToken).ConfigureAwait(false);
         }
 
         return result;
@@ -1298,16 +1345,17 @@ public sealed partial class GitRepoHandler(string executablePath = "git") : IGit
 
     public async Task<ProcessResult> SkipRebaseCommitAsync(string path, CancellationToken cancellationToken = default)
     {
-        var dataDir = RebaseDataDir(path);
-        var messageDir = Path.Combine(dataDir, "messages");
-        var messageEditor = Path.Combine(dataDir, OperatingSystem.IsWindows() ? "message-editor.cmd" : "message-editor.sh");
+        var gitDir = await ResolveGitDirAsync(path, cancellationToken).ConfigureAwait(false);
+        var dataDir = Host.CombinePath(gitDir, "avgit-rebase");
+        var messageDir = Host.CombinePath(dataDir, "messages");
+        var messageEditor = Host.CombinePath(dataDir, Host.IsWindows ? "message-editor.cmd" : "message-editor.sh");
         Dictionary<string, string>? environment = null;
-        if (File.Exists(messageEditor))
+        if (await Host.FileExistsAsync(messageEditor, cancellationToken).ConfigureAwait(false))
         {
             environment = new Dictionary<string, string>
             {
                 ["AVGIT_MSG_DIR"] = messageDir,
-                ["AVGIT_GIT_DIR"] = GetGitDir(path),
+                ["AVGIT_GIT_DIR"] = gitDir,
                 ["GIT_EDITOR"] = '"' + messageEditor + '"'
             };
         }
@@ -1316,9 +1364,9 @@ public sealed partial class GitRepoHandler(string executablePath = "git") : IGit
             ? await GitAsync(path, cancellationToken, "rebase", "--skip").ConfigureAwait(false)
             : await GitWithEnvAsync(path, ["rebase", "--skip"], environment, cancellationToken).ConfigureAwait(false);
 
-        if (!IsRebaseInProgressAt(path))
+        if (!await IsRebaseInProgressAtAsync(gitDir, cancellationToken).ConfigureAwait(false))
         {
-            ClearRebaseData(path);
+            await ClearRebaseDataAsync(gitDir, cancellationToken).ConfigureAwait(false);
         }
 
         return result;
@@ -1359,67 +1407,63 @@ public sealed partial class GitRepoHandler(string executablePath = "git") : IGit
         IReadOnlyDictionary<string, string>? rewordMessages = null, bool fromRoot = false,
         CancellationToken cancellationToken = default)
     {
-        ClearRebaseData(path);
-        var dataDir = RebaseDataDir(path);
-        Directory.CreateDirectory(dataDir);
-        var todoPath = Path.Combine(dataDir, "todo.txt");
-        var isWindows = OperatingSystem.IsWindows();
-        var editorPath = Path.Combine(dataDir, isWindows ? "sequence-editor.cmd" : "sequence-editor.sh");
-        var messageEditorPath = Path.Combine(dataDir, isWindows ? "message-editor.cmd" : "message-editor.sh");
-        var messageDir = Path.Combine(dataDir, "messages");
-        Directory.CreateDirectory(messageDir);
+        var gitDir = await ResolveGitDirAsync(path, cancellationToken).ConfigureAwait(false);
+        await ClearRebaseDataAsync(gitDir, cancellationToken).ConfigureAwait(false);
+        var dataDir = Host.CombinePath(gitDir, "avgit-rebase");
+        await Host.CreateDirectoryAsync(dataDir, cancellationToken).ConfigureAwait(false);
+        var todoPath = Host.CombinePath(dataDir, "todo.txt");
+        var isWindows = Host.IsWindows;
+        var editorPath = Host.CombinePath(dataDir, isWindows ? "sequence-editor.cmd" : "sequence-editor.sh");
+        var messageEditorPath = Host.CombinePath(dataDir, isWindows ? "message-editor.cmd" : "message-editor.sh");
+        var messageDir = Host.CombinePath(dataDir, "messages");
+        await Host.CreateDirectoryAsync(messageDir, cancellationToken).ConfigureAwait(false);
         var keepForContinuation = false;
 
         try
         {
-            await File.WriteAllTextAsync(todoPath, todo, cancellationToken).ConfigureAwait(false);
+            await Host.WriteTextFileAsync(todoPath, todo, false, cancellationToken).ConfigureAwait(false);
             if (rewordMessages is not null)
             {
                 foreach (KeyValuePair<string, string> pair in rewordMessages)
                 {
                     if (!string.IsNullOrEmpty(pair.Value))
                     {
-                        await File.WriteAllTextAsync(Path.Combine(messageDir, "msg-" + pair.Key + ".txt"),
-                            pair.Value, cancellationToken).ConfigureAwait(false);
+                        await Host.WriteTextFileAsync(Host.CombinePath(messageDir, "msg-" + pair.Key + ".txt"),
+                            pair.Value, false, cancellationToken).ConfigureAwait(false);
                     }
                 }
             }
 
             if (isWindows)
             {
-                await File.WriteAllTextAsync(editorPath,
-                    "@echo off\r\ncopy /y \"%AVGIT_TODO%\" \"%~1\" >nul\r\n", cancellationToken).ConfigureAwait(false);
-                await File.WriteAllTextAsync(messageEditorPath,
+                await Host.WriteTextFileAsync(editorPath,
+                    "@echo off\r\ncopy /y \"%AVGIT_TODO%\" \"%~1\" >nul\r\n", false, cancellationToken).ConfigureAwait(false);
+                await Host.WriteTextFileAsync(messageEditorPath,
                     "@echo off\r\n" +
                     "set \"LAST=\"\r\n" +
                     "for /f \"usebackq delims=\" %%l in (\"%AVGIT_GIT_DIR%\\rebase-merge\\done\") do set \"LAST=%%l\"\r\n" +
                     "for /f \"tokens=1,2\" %%a in (\"%LAST%\") do if /i \"%%a\"==\"reword\" if exist \"%AVGIT_MSG_DIR%\\msg-%%b.txt\" copy /y \"%AVGIT_MSG_DIR%\\msg-%%b.txt\" \"%~1\" >nul\r\n" +
-                    "exit /b 0\r\n", cancellationToken).ConfigureAwait(false);
+                    "exit /b 0\r\n", false, cancellationToken).ConfigureAwait(false);
             }
             else
             {
-                await File.WriteAllTextAsync(editorPath,
-                    "#!/bin/sh\ncp \"$AVGIT_TODO\" \"$1\"\n", cancellationToken).ConfigureAwait(false);
-                await File.WriteAllTextAsync(messageEditorPath,
+                await Host.WriteTextFileAsync(editorPath,
+                    "#!/bin/sh\ncp \"$AVGIT_TODO\" \"$1\"\n", true, cancellationToken).ConfigureAwait(false);
+                await Host.WriteTextFileAsync(messageEditorPath,
                     "#!/bin/sh\nfile=\"$1\"\n" +
                     "last=$(tail -n 1 \"$AVGIT_GIT_DIR/rebase-merge/done\" 2>/dev/null)\n" +
                     "set -- $last\n" +
                     "[ \"$1\" = \"reword\" ] || exit 0\n" +
                     "sha=$2\n" +
                     "if [ -f \"$AVGIT_MSG_DIR/msg-$sha.txt\" ]; then cp \"$AVGIT_MSG_DIR/msg-$sha.txt\" \"$file\"; fi\n" +
-                    "exit 0\n", cancellationToken).ConfigureAwait(false);
-                UnixFileMode mode = UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute
-                           | UnixFileMode.GroupRead | UnixFileMode.GroupExecute
-                           | UnixFileMode.OtherRead | UnixFileMode.OtherExecute;
-                File.SetUnixFileMode(editorPath, mode);
-                File.SetUnixFileMode(messageEditorPath, mode);
+                    "exit 0\n", true, cancellationToken).ConfigureAwait(false);
             }
 
             var environment = new Dictionary<string, string>
             {
                 ["AVGIT_TODO"] = todoPath,
                 ["AVGIT_MSG_DIR"] = messageDir,
-                ["AVGIT_GIT_DIR"] = GetGitDir(path),
+                ["AVGIT_GIT_DIR"] = gitDir,
                 ["GIT_SEQUENCE_EDITOR"] = '"' + editorPath + '"',
                 ["GIT_EDITOR"] = '"' + messageEditorPath + '"'
             };
@@ -1430,7 +1474,7 @@ public sealed partial class GitRepoHandler(string executablePath = "git") : IGit
             ProcessResult result = await GitWithEnvAsync(path, rebaseArgs, environment, cancellationToken)
                 .ConfigureAwait(false);
 
-            if (IsRebaseInProgressAt(path))
+            if (await IsRebaseInProgressAtAsync(gitDir, cancellationToken).ConfigureAwait(false))
             {
                 keepForContinuation = true;
             }
@@ -1441,32 +1485,27 @@ public sealed partial class GitRepoHandler(string executablePath = "git") : IGit
         {
             if (!keepForContinuation)
             {
-                ClearRebaseData(path);
+                await ClearRebaseDataAsync(gitDir, cancellationToken).ConfigureAwait(false);
             }
         }
     }
 
-    private static bool IsRebaseInProgressAt(string path)
-        => Directory.Exists(Path.Combine(GetGitDir(path), "rebase-merge"))
-           || Directory.Exists(Path.Combine(GetGitDir(path), "rebase-apply"));
+    private async Task<bool> IsRebaseInProgressAtAsync(string gitDir, CancellationToken cancellationToken)
+        => await Host.DirectoryExistsAsync(Host.CombinePath(gitDir, "rebase-merge"), cancellationToken).ConfigureAwait(false)
+           || await Host.DirectoryExistsAsync(Host.CombinePath(gitDir, "rebase-apply"), cancellationToken).ConfigureAwait(false);
 
-    private static string RebaseDataDir(string path) => Path.Combine(GetGitDir(path), "avgit-rebase");
-
-    private static void ClearRebaseData(string path)
+    private async Task ClearRebaseDataAsync(string gitDir, CancellationToken cancellationToken)
     {
         try
         {
-            var dir = RebaseDataDir(path);
-            if (Directory.Exists(dir))
-            {
-                Directory.Delete(dir, true);
-            }
+            await Host.DeleteAsync(Host.CombinePath(gitDir, "avgit-rebase"), cancellationToken).ConfigureAwait(false);
         }
         catch
         {
             // Best effort; a later rebase recreates the directory.
         }
     }
+
     public async Task<ProcessResult> InitAsync(string path, CancellationToken cancellationToken = default)
         => await GitAsync(path, cancellationToken, "init").ConfigureAwait(false);
 
@@ -1479,10 +1518,10 @@ public sealed partial class GitRepoHandler(string executablePath = "git") : IGit
         IReadOnlyList<string>? extraOptions, CancellationToken cancellationToken = default)
     {
         // A trailing separator would make GetFileName return "" and clone into the parent.
-        var fullDestination = Path.TrimEndingDirectorySeparator(Path.GetFullPath(destination));
-        var parent = Path.GetDirectoryName(fullDestination);
-        var folder = Path.GetFileName(fullDestination);
-        if (string.IsNullOrEmpty(parent) || !Directory.Exists(parent))
+        var fullDestination = Host.NormalizePath(destination);
+        var parent = Host.GetDirectoryName(fullDestination);
+        var folder = Host.GetFileName(fullDestination);
+        if (string.IsNullOrEmpty(parent) || !await Host.DirectoryExistsAsync(parent, cancellationToken).ConfigureAwait(false))
         {
             return new ProcessResult(-1, string.Empty, GitStrings.Clone_ParentMissing);
         }
@@ -1509,7 +1548,7 @@ public sealed partial class GitRepoHandler(string executablePath = "git") : IGit
         args.Add(url);
         args.Add(folder);
 
-        return await ProcessRunner.RunAsync(ExecutablePath, parent, args, null, BuildEnvironment(null), cancellationToken)
+        return await Host.RunAsync(ExecutablePath, parent, args, null, BuildEnvironment(null), cancellationToken)
             .ConfigureAwait(false);
     }
 

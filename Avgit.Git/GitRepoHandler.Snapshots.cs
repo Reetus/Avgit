@@ -90,15 +90,16 @@ public sealed partial class GitRepoHandler
         Task<string> gitDirTask = ResolveGitDirAsync(path, cancellationToken);
         ProcessResult result = await GitAsync(path, cancellationToken, args).ConfigureAwait(false);
         var gitDir = await gitDirTask.ConfigureAwait(false);
+        RepoOperations operations = await DetectOperationsAsync(gitDir, cancellationToken).ConfigureAwait(false);
 
         if (!result.Success)
         {
-            var failed = new RepoSummary { Operations = DetectOperations(gitDir), IsClean = false };
+            var failed = new RepoSummary { Operations = operations, IsClean = false };
             return new StatusSnapshot([], [], failed,
                 result.Cancelled ? null : DescribeFailure("git status", result));
         }
 
-        return ParseStatus(path, result.Output, mask, DetectOperations(gitDir));
+        return ParseStatus(path, result.Output, mask, operations, Host.CombinePath);
     }
 
     private async Task<string> ResolveGitDirAsync(string path, CancellationToken cancellationToken)
@@ -113,11 +114,32 @@ public sealed partial class GitRepoHandler
         if (resolved.Length == 0)
         {
             // Not cached: the repository may not exist yet, or git failed to start.
-            return GetGitDir(path);
+            return Host.CombinePath(path, ".git");
         }
 
         _gitDirs[path] = resolved;
         return resolved;
+    }
+
+    public Task<string> GetGitDirPathAsync(string path, CancellationToken cancellationToken = default)
+        => ResolveGitDirAsync(path, cancellationToken);
+
+    /// <summary>The repository's shared git directory, resolved on the repository's host.</summary>
+    public async Task<string> GetCommonGitDirPathAsync(string path, CancellationToken cancellationToken = default)
+    {
+        var gitDir = await ResolveGitDirAsync(path, cancellationToken).ConfigureAwait(false);
+        var commonDirFile = Host.CombinePath(gitDir, "commondir");
+        if (await Host.FileExistsAsync(commonDirFile, cancellationToken).ConfigureAwait(false))
+        {
+            var text = await Host.ReadTextFileAsync(commonDirFile, cancellationToken).ConfigureAwait(false);
+            if (!string.IsNullOrWhiteSpace(text))
+            {
+                var common = text.Trim();
+                return Host.NormalizePath(Host.IsPathRooted(common) ? common : Host.CombinePath(gitDir, common));
+            }
+        }
+
+        return gitDir;
     }
 
     /// <summary>
@@ -131,8 +153,13 @@ public sealed partial class GitRepoHandler
     /// <param name="operations">In-progress operations, from <see cref="DetectOperations"/>.</param>
     public static StatusSnapshot ParseStatus(string repoPath, string output, PathState mask,
         RepoOperations operations = RepoOperations.None)
+        => ParseStatus(repoPath, output, mask, operations, null);
+
+    /// <summary>Status parser with a host-specific path combiner for building <see cref="ChangedFile.FullPath"/>.</summary>
+    public static StatusSnapshot ParseStatus(string repoPath, string output, PathState mask,
+        RepoOperations operations, Func<string, string, string>? combinePath)
     {
-        var parser = new StatusParser(repoPath, mask);
+        var parser = new StatusParser(repoPath, mask, combinePath);
         var pos = 0;
         while (pos < output.Length)
         {
@@ -294,9 +321,81 @@ public sealed partial class GitRepoHandler
         return operations;
     }
 
-    /// <summary>Accumulates the two lists, the branch headers and the counts during one parse.</summary>
-    private sealed class StatusParser(string repoPath, PathState mask)
+    /// <summary>Host-aware operation markers, checked in one round trip on a remote host.</summary>
+    private async Task<RepoOperations> DetectOperationsAsync(string gitDir, CancellationToken cancellationToken)
     {
+        if (string.IsNullOrEmpty(gitDir))
+        {
+            return RepoOperations.None;
+        }
+
+        var mergeHead = Host.CombinePath(gitDir, "MERGE_HEAD");
+        var rebaseMerge = Host.CombinePath(gitDir, "rebase-merge");
+        var rebaseApply = Host.CombinePath(gitDir, "rebase-apply");
+        var applying = Host.CombinePath(rebaseApply, "applying");
+        var cherryPickHead = Host.CombinePath(gitDir, "CHERRY_PICK_HEAD");
+        var revertHead = Host.CombinePath(gitDir, "REVERT_HEAD");
+        var bisectLog = Host.CombinePath(gitDir, "BISECT_LOG");
+        IReadOnlySet<string> existing = await Host.ExistingPathsAsync(
+            [mergeHead, rebaseMerge, rebaseApply, applying, cherryPickHead, revertHead, bisectLog],
+            cancellationToken).ConfigureAwait(false);
+        var operations = RepoOperations.None;
+        if (existing.Contains(mergeHead))
+        {
+            operations |= RepoOperations.Merge;
+        }
+
+        if (existing.Contains(rebaseMerge))
+        {
+            operations |= RepoOperations.Rebase;
+        }
+
+        if (existing.Contains(rebaseApply))
+        {
+            operations |= existing.Contains(applying) ? RepoOperations.ApplyMailbox : RepoOperations.Rebase;
+        }
+
+        if (existing.Contains(cherryPickHead))
+        {
+            operations |= RepoOperations.CherryPick;
+        }
+
+        if (existing.Contains(revertHead))
+        {
+            operations |= RepoOperations.Revert;
+        }
+
+        if (existing.Contains(bisectLog))
+        {
+            operations |= RepoOperations.Bisect;
+        }
+
+        return operations;
+    }
+
+    private static string DefaultCombinePath(string root, string relativePath)
+        => Path.Combine(root, relativePath.Replace('/', Path.DirectorySeparatorChar));
+
+    private static ChangedFile CreateParsedRecord(Func<string, string, string> combinePath, string repoPath, string filePath,
+        string? oldPath, ChangeArea area, PathState status, PathState indexStatus, PathState workTreeStatus)
+    {
+        return new ChangedFile
+        {
+            Area = area,
+            RelativePath = filePath,
+            FileName = GitFileName(filePath),
+            FullPath = combinePath(repoPath, filePath),
+            Status = status,
+            IndexStatus = indexStatus,
+            WorkTreeStatus = workTreeStatus,
+            OldPath = oldPath
+        };
+    }
+
+    /// <summary>Accumulates the two lists, the branch headers and the counts during one parse.</summary>
+    private sealed class StatusParser(string repoPath, PathState mask, Func<string, string, string>? combinePath)
+    {
+        private readonly Func<string, string, string> _combinePath = combinePath ?? DefaultCombinePath;
         private readonly List<ChangedFile> _staged = [];
         private readonly List<ChangedFile> _unstaged = [];
         private string? _branch;
@@ -379,14 +478,14 @@ public sealed partial class GitRepoHandler
             PathState counted = PathState.None;
             if (index is not (PathState.Unchanged or PathState.None) && (mask & index) != 0)
             {
-                _staged.Add(CreateRecord(repoPath, path, OldPathFor(index, originalPath), ChangeArea.Index,
+                _staged.Add(CreateRecord(path, OldPathFor(index, originalPath), ChangeArea.Index,
                     index, index, workTree));
                 counted = index;
             }
 
             if (workTree is not (PathState.Unchanged or PathState.None) && (mask & workTree) != 0)
             {
-                _unstaged.Add(CreateRecord(repoPath, path, OldPathFor(workTree, originalPath), ChangeArea.WorkTree,
+                _unstaged.Add(CreateRecord(path, OldPathFor(workTree, originalPath), ChangeArea.WorkTree,
                     workTree, index, workTree));
                 if (counted == PathState.None)
                 {
@@ -396,6 +495,10 @@ public sealed partial class GitRepoHandler
 
             Count(counted);
         }
+
+        private ChangedFile CreateRecord(string filePath, string? oldPath, ChangeArea area,
+            PathState status, PathState indexStatus, PathState workTreeStatus)
+            => CreateParsedRecord(_combinePath, repoPath, filePath, oldPath, area, status, indexStatus, workTreeStatus);
 
         /// <summary>
         /// A conflicted path. It goes only in the unstaged list: "unstage" runs
@@ -408,7 +511,7 @@ public sealed partial class GitRepoHandler
                 return;
             }
 
-            _unstaged.Add(CreateRecord(repoPath, path, null, ChangeArea.WorkTree,
+            _unstaged.Add(CreateRecord(path, null, ChangeArea.WorkTree,
                 PathState.Conflicted, PathState.Conflicted, PathState.Conflicted));
             Count(PathState.Conflicted);
         }
@@ -421,7 +524,7 @@ public sealed partial class GitRepoHandler
                 return;
             }
 
-            _unstaged.Add(CreateRecord(repoPath, path, null, ChangeArea.WorkTree, state, PathState.Unchanged, state));
+            _unstaged.Add(CreateRecord(path, null, ChangeArea.WorkTree, state, PathState.Unchanged, state));
             Count(state);
         }
 
@@ -549,7 +652,7 @@ public sealed partial class GitRepoHandler
             Tags = tags
         };
 
-        return new CommitResult(new CommitSnapshot(details, ParseNameStatus(path, output[(end + 1)..])), null);
+        return new CommitResult(new CommitSnapshot(details, ParseNameStatus(path, output[(end + 1)..], Host.CombinePath)), null);
     }
 
     /// <summary>Branches and tags from one for-each-ref, with remotes and stashes in parallel.</summary>
@@ -583,7 +686,9 @@ public sealed partial class GitRepoHandler
         }
 
         List<BranchRef> branches = refs.Success ? ParseBranches(refs.Output) : [];
-        IReadOnlyList<WorktreeInfo> worktrees = worktreeList.Success ? ParseWorktrees(worktreeList.Output) : [];
+        IReadOnlyList<WorktreeInfo> worktrees = worktreeList.Success
+            ? ParseWorktrees(worktreeList.Output, Host.NormalizePath)
+            : [];
         foreach (WorktreeInfo worktree in worktrees)
         {
             if (worktree.BranchName.Length > 0
@@ -607,6 +712,9 @@ public sealed partial class GitRepoHandler
     /// form (git prints forward slashes on Windows).
     /// </summary>
     public static IReadOnlyList<WorktreeInfo> ParseWorktrees(string output)
+        => ParseWorktrees(output, null);
+
+    public static IReadOnlyList<WorktreeInfo> ParseWorktrees(string output, Func<string, string>? normalizePath)
     {
         var list = new List<WorktreeInfo>();
         string? path = null;
@@ -636,7 +744,7 @@ public sealed partial class GitRepoHandler
             else if (text.StartsWith("worktree ", StringComparison.Ordinal))
             {
                 Flush();
-                path = NormalizeWorktreePath(text["worktree ".Length..]);
+                path = NormalizeWorktreePath(text["worktree ".Length..], normalizePath);
             }
             else if (text.StartsWith("HEAD ", StringComparison.Ordinal))
             {
@@ -669,8 +777,20 @@ public sealed partial class GitRepoHandler
         return list;
     }
 
-    private static string NormalizeWorktreePath(string path)
+    private static string NormalizeWorktreePath(string path, Func<string, string>? normalizePath)
     {
+        if (normalizePath is not null)
+        {
+            try
+            {
+                return normalizePath(path);
+            }
+            catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
+            {
+                return path;
+            }
+        }
+
         try
         {
             return Path.GetFullPath(path);
@@ -706,12 +826,15 @@ public sealed partial class GitRepoHandler
     /// </summary>
     public async Task<bool> EnsureCommitGraphAsync(string path, CancellationToken cancellationToken = default)
     {
-        var objects = Path.Combine(GetCommonGitDir(path), "objects");
-        var info = Path.Combine(objects, "info");
-        if (!Directory.Exists(objects)
-            || File.Exists(Path.Combine(info, "commit-graph"))
-            || File.Exists(Path.Combine(info, "commit-graphs", "commit-graph-chain"))
-            || File.Exists(Path.Combine(GetCommonGitDir(path), "shallow")))
+        var commonGitDir = await GetCommonGitDirPathAsync(path, cancellationToken).ConfigureAwait(false);
+        var objects = Host.CombinePath(commonGitDir, "objects");
+        var info = Host.CombinePath(objects, "info");
+        var commitGraph = Host.CombinePath(info, "commit-graph");
+        var chain = Host.CombinePath(Host.CombinePath(info, "commit-graphs"), "commit-graph-chain");
+        var shallow = Host.CombinePath(commonGitDir, "shallow");
+        IReadOnlySet<string> existing = await Host.ExistingPathsAsync([objects, commitGraph, chain, shallow], cancellationToken)
+            .ConfigureAwait(false);
+        if (!existing.Contains(objects) || existing.Contains(commitGraph) || existing.Contains(chain) || existing.Contains(shallow))
         {
             return false;
         }
@@ -777,7 +900,11 @@ public sealed partial class GitRepoHandler
     /// copies. <c>X</c> and letters git may add in future are skipped.
     /// </summary>
     public static List<ChangedFile> ParseNameStatus(string repoPath, string output)
+        => ParseNameStatus(repoPath, output, null);
+
+    public static List<ChangedFile> ParseNameStatus(string repoPath, string output, Func<string, string, string>? combinePath)
     {
+        combinePath ??= DefaultCombinePath;
         var list = new List<ChangedFile>();
         var pos = 0;
         while (pos < output.Length)
@@ -812,7 +939,7 @@ public sealed partial class GitRepoHandler
                 continue;
             }
 
-            list.Add(CreateRecord(repoPath, newPath, oldPath, ChangeArea.Commit, status, status, PathState.Unchanged));
+            list.Add(CreateParsedRecord(combinePath, repoPath, newPath, oldPath, ChangeArea.Commit, status, status, PathState.Unchanged));
         }
 
         return list;

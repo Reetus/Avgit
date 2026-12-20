@@ -139,7 +139,9 @@ public sealed class AdvancedGitWindow : Window
     }
 
     private Task<ProcessResult> RunShellAsync(string command)
-        => ProcessRunner.RunShellAsync(_repository.Path, command);
+        => _repository.Host.IsRemote
+            ? _repository.Host.RunAsync("/bin/sh", _repository.Path, ["-c", command])
+            : ProcessRunner.RunShellAsync(_repository.Path, command);
 
     private async Task RunAsync(string label, Func<Task<ProcessResult>> action)
     {
@@ -859,7 +861,7 @@ public sealed class AdvancedGitWindow : Window
                         await _dialogs.ShowMessageAsync(Strings.Advanced_ExternalDiff, Strings.Advanced_ConfigureExternalDiffFirst);
                         return;
                     }
-                    var full = System.IO.Path.Combine(_repository.Path, file.RelativePath.Replace('/', System.IO.Path.DirectorySeparatorChar));
+                    var full = _repository.Host.CombinePath(_repository.Path, file.RelativePath);
                     command = command.Replace("{repo}", _repository.Path, StringComparison.OrdinalIgnoreCase)
                         .Replace("{file}", full, StringComparison.OrdinalIgnoreCase)
                         .Replace("{sha}", _repository.SelectedCommit?.Row.CommitId ?? "", StringComparison.OrdinalIgnoreCase);
@@ -875,7 +877,7 @@ public sealed class AdvancedGitWindow : Window
                         await _dialogs.ShowMessageAsync(Strings.Advanced_ExternalMerge, Strings.Advanced_ConfigureExternalMergeFirst);
                         return;
                     }
-                    var full = System.IO.Path.Combine(_repository.Path, file.RelativePath.Replace('/', System.IO.Path.DirectorySeparatorChar));
+                    var full = _repository.Host.CombinePath(_repository.Path, file.RelativePath);
                     IReadOnlyDictionary<string, string> stages = await _repository.Advanced.GetConflictStagesAsync(file.RelativePath);
                     if (stages.Count < 3)
                     {
@@ -897,7 +899,7 @@ public sealed class AdvancedGitWindow : Window
                     {
                         foreach (var path in stages.Values)
                         {
-                            try { File.Delete(path); } catch { }
+                            try { await _repository.Host.DeleteAsync(path); } catch { }
                         }
                     }
                 }),
@@ -906,9 +908,16 @@ public sealed class AdvancedGitWindow : Window
                     try
                     {
                         var hooks = await _repository.Advanced.GetHooksPathAsync();
-                        if (hooks is not null && Directory.Exists(hooks))
+                        if (hooks is not null && await _repository.Host.DirectoryExistsAsync(hooks))
                         {
-                            Process.Start(new ProcessStartInfo { FileName = hooks, UseShellExecute = true });
+                            if (_repository.Host.IsRemote)
+                            {
+                                _status.Text = string.Format(Strings.Advanced_RemoteHooksFolder, hooks);
+                            }
+                            else
+                            {
+                                Process.Start(new ProcessStartInfo { FileName = hooks, UseShellExecute = true });
+                            }
                         }
                         else
                         {
@@ -925,7 +934,7 @@ public sealed class AdvancedGitWindow : Window
                     try
                     {
                         var hooks = await _repository.Advanced.GetHooksPathAsync();
-                        if (hooks is null || !Directory.Exists(hooks))
+                        if (hooks is null || !await _repository.Host.DirectoryExistsAsync(hooks))
                         {
                             _status.Text = Strings.Advanced_HooksFolderNotFound;
                             return;
@@ -943,9 +952,9 @@ public sealed class AdvancedGitWindow : Window
                             return;
                         }
 
-                        var path = System.IO.Path.Combine(hooks, name);
-                        var initial = File.Exists(path)
-                            ? await File.ReadAllTextAsync(path)
+                        var path = _repository.Host.CombinePath(hooks, name);
+                        var initial = await _repository.Host.FileExistsAsync(path)
+                            ? await _repository.Host.ReadTextFileAsync(path) ?? string.Empty
                             : "#!/bin/sh\n\n";
                         var edited = await _dialogs.EditTextAsync(string.Format(Strings.Advanced_EditHookTitle, name), path, initial);
                         if (edited is null)
@@ -953,14 +962,14 @@ public sealed class AdvancedGitWindow : Window
                             return;
                         }
 
-                        await File.WriteAllTextAsync(path, edited);
-                        if (!OperatingSystem.IsWindows())
+                        ProcessResult write = await _repository.Host.WriteTextFileAsync(path, edited,
+                            makeExecutable: !_repository.Host.IsWindows);
+                        if (!write.Success)
                         {
-                            File.SetUnixFileMode(path,
-                                UnixFileMode.UserRead | UnixFileMode.UserWrite | UnixFileMode.UserExecute |
-                                UnixFileMode.GroupRead | UnixFileMode.GroupExecute |
-                                UnixFileMode.OtherRead | UnixFileMode.OtherExecute);
+                            _status.Text = write.Combined;
+                            return;
                         }
+
                         _status.Text = string.Format(Strings.Advanced_SavedHook, name);
                     }
                     catch (Exception ex)

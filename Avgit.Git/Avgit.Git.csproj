@@ -9,6 +9,7 @@
   </PropertyGroup>
   <ItemGroup>
     <ProjectReference Include="..\Avgit.Core\Avgit.Core.csproj" />
+    <PackageReference Include="Tmds.Ssh" Version="0.90.1" />
   </ItemGroup>
 
   <!-- Messages surfaced to the user; the GitStrings class is generated at build time.

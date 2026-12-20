@@ -33,6 +33,7 @@
         <Separator />
         <MenuItem Header="{x:Static res:Strings.Main_Exit}" Command="{Binding ExitCommand}" />
       </MenuItem>
+      <MenuItem x:Name="SourceMenu" Header="{x:Static res:Strings.Main_MenuSource}" />
       <MenuItem Header="{x:Static res:Strings.Main_MenuRepository}">
         <MenuItem Header="{x:Static res:Strings.Common_Refresh}" Command="{Binding Repository.RefreshCommand}" />
         <Separator />
@@ -181,6 +182,8 @@
           <TextBlock Text="{Binding Repository.BranchAndRevisionText}" VerticalAlignment="Center" FontSize="12" />
         </StackPanel>
         <StackPanel Grid.Column="2" Orientation="Horizontal" Spacing="8">
+          <TextBlock Text="{Binding SelectedSourceLabel}" FontSize="11" Foreground="#A0A0A0"
+                     VerticalAlignment="Center" TextTrimming="CharacterEllipsis" MaxWidth="240" />
           <ProgressBar Width="90" Height="4" IsIndeterminate="True" VerticalAlignment="Center"
                        IsVisible="{Binding Repository.IsBusy, FallbackValue=False}" />
           <Button Classes="toolbar icon" controls:ButtonIcon.Data="{StaticResource IconSettings}"

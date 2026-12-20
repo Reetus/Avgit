@@ -78,6 +78,131 @@ public static class SyntheticDiff
     }
 
     /// <summary>
+    /// A new-file diff built from bytes read from a remote host. <paramref name="truncated"/>
+    /// is true when only the first part of the file was read.
+    /// </summary>
+    public static string ForUntrackedFileContent(string repositoryRelativePath, byte[] content, bool truncated,
+        string mode = "100644")
+    {
+        var path = repositoryRelativePath.Replace('\\', '/');
+        var builder = new StringBuilder();
+        builder.Append("diff --git ").Append(TextUtil.QuoteGitPath("a/" + path)).Append(' ')
+            .Append(TextUtil.QuoteGitPath("b/" + path)).Append('\n');
+        builder.Append("new file mode ").Append(mode).Append('\n');
+
+        if (FileText.LooksBinary(content))
+        {
+            builder.Append("Binary files /dev/null and ").Append(TextUtil.QuoteGitPath("b/" + path)).Append(" differ\n");
+            return builder.ToString();
+        }
+
+        var text = FileText.DecodeText(content, complete: !truncated);
+        List<string> lines = FileText.SplitKeepingCarriageReturns(text, out var endsWithNewline);
+        if (truncated && !endsWithNewline && lines.Count > 1)
+        {
+            lines.RemoveAt(lines.Count - 1);
+            endsWithNewline = true;
+        }
+
+        if (lines.Count == 0 && !truncated)
+        {
+            return builder.ToString();
+        }
+
+        var count = lines.Count + (truncated ? 1 : 0);
+        builder.Append("--- /dev/null\n");
+        builder.Append("+++ ").Append(TextUtil.QuoteGitPath("b/" + path)).Append('\n');
+        builder.Append("@@ -0,0 +1");
+        if (count != 1)
+        {
+            builder.Append(',').Append(count.ToString(CultureInfo.InvariantCulture));
+        }
+
+        builder.Append(" @@\n");
+        foreach (var line in lines)
+        {
+            builder.Append('+').Append(line).Append('\n');
+        }
+
+        if (!endsWithNewline && !truncated && lines.Count > 0)
+        {
+            builder.Append('\\').Append(NoNewline).Append('\n');
+        }
+
+        return builder.ToString();
+    }
+
+    /// <summary>
+    /// A content diff built from bytes read from a remote host. <paramref name="truncatedFile"/>
+    /// is true when only a prefix of the file was available.
+    /// </summary>
+    public static FileDiff CreateContentFile(string repositoryRelativePath, byte[]? content, DiffSetup environment,
+        int maxLines = 500, bool truncatedFile = false)
+    {
+        var file = new FileDiff(environment)
+        {
+            FileName = repositoryRelativePath.Replace('\\', '/'),
+            State = PathState.Unchanged
+        };
+
+        if (content is null)
+        {
+            return file;
+        }
+
+        if (FileText.LooksBinary(content))
+        {
+            file.Binary = true;
+            return file;
+        }
+
+        var text = FileText.DecodeText(content, complete: !truncatedFile);
+        List<string> lines = FileText.SplitLinesLimited(text, maxLines, out var endsWithNewline, out var truncatedLines);
+        var truncated = truncatedLines || truncatedFile;
+        file.Truncated = truncated;
+        if (lines.Count == 0)
+        {
+            return file;
+        }
+
+        var items = new ObservableCollection<HunkLine>();
+        for (var i = 0; i < lines.Count; i++)
+        {
+            var number = (i + 1).ToString(CultureInfo.InvariantCulture);
+            items.Add(new HunkLine
+            {
+                Marker = ' ',
+                RawText = lines[i],
+                Text = TextUtil.ConvertTabsToSpaces(TextUtil.StripBidiControls(lines[i].Replace("\r", string.Empty, StringComparison.Ordinal)), 4),
+                OldLineNo = number,
+                NewLineNo = number
+            });
+        }
+
+        if (!endsWithNewline && !truncated)
+        {
+            items.Add(new HunkLine { Marker = '\\', RawText = NoNewline, Text = NoNewline });
+        }
+
+        var count = lines.Count.ToString(CultureInfo.InvariantCulture);
+        file.Hunks =
+        [
+            new Hunk(file)
+            {
+                Number = 1,
+                OldStart = 1,
+                OldEnd = lines.Count,
+                NewStart = 1,
+                NewEnd = lines.Count,
+                RawText = lines.Count == 1 ? "@@ -1 +1 @@" : $"@@ -1,{count} +1,{count} @@",
+                Truncated = truncated,
+                LineItems = items
+            }
+        ];
+        return file;
+    }
+
+    /// <summary>
     /// Builds a <see cref="FileDiff"/> that shows a file's current content as
     /// context lines (<see cref="PathState.Unchanged"/>, one hunk), up to
     /// <paramref name="maxLines"/> lines. Binary files get <see cref="FileDiff.Binary"/>
@@ -177,18 +302,78 @@ public static class FileText
             using var stream = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.ReadWrite | FileShare.Delete);
             var buffer = new byte[BinaryProbeBytes];
             var read = ReadFully(stream, buffer);
-            var bytes = buffer.AsSpan(0, read);
-            if (DetectBom(bytes, out _) is { } encoding && encoding is not UTF8Encoding)
-            {
-                return false;
-            }
-
-            return bytes.Contains((byte)0);
+            return LooksBinary(buffer.AsSpan(0, read));
         }
         catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
         {
             return false;
         }
+    }
+
+    /// <summary>Byte-array form of <see cref="LooksBinary(string)"/>.</summary>
+    public static bool LooksBinary(ReadOnlySpan<byte> content)
+    {
+        var bytes = content.Length > BinaryProbeBytes ? content[..BinaryProbeBytes] : content;
+        if (DetectBom(bytes, out _) is { } encoding && encoding is not UTF8Encoding)
+        {
+            return false;
+        }
+
+        return bytes.Contains((byte)0);
+    }
+
+    /// <summary>Decodes bytes read from a file, honouring a UTF-8/16/32 byte-order mark.</summary>
+    public static string DecodeText(ReadOnlySpan<byte> bytes, bool complete = true)
+    {
+        Encoding encoding = DetectBom(bytes, out var bomLength) ?? new UTF8Encoding(false);
+        bytes = bytes[bomLength..];
+        Decoder decoder = encoding.GetDecoder();
+        var chars = new char[encoding.GetMaxCharCount(bytes.Length)];
+        var count = decoder.GetChars(bytes, chars, flush: complete);
+        return new string(chars, 0, count);
+    }
+
+    /// <summary>
+    /// Splits decoded text into up to <paramref name="maxLines"/> lines, keeping carriage
+    /// returns; matches <see cref="ReadLines(string, int, out bool, out bool)"/>.
+    /// </summary>
+    public static List<string> SplitLinesLimited(string text, int maxLines, out bool endsWithNewline, out bool truncated)
+    {
+        var lines = new List<string>();
+        truncated = false;
+        endsWithNewline = true;
+        var limit = Math.Max(maxLines, 0);
+        if (text.Length == 0)
+        {
+            return lines;
+        }
+
+        var pos = 0;
+        while (pos < text.Length)
+        {
+            if (lines.Count >= limit)
+            {
+                truncated = true;
+                return lines;
+            }
+
+            var newline = text.IndexOf('\n', pos);
+            if (newline < 0)
+            {
+                lines.Add(text[pos..]);
+                endsWithNewline = false;
+                return lines;
+            }
+
+            lines.Add(text[pos..newline]);
+            pos = newline + 1;
+            if (pos == text.Length)
+            {
+                return lines;
+            }
+        }
+
+        return lines;
     }
 
     /// <summary>

@@ -41,6 +41,11 @@ public sealed class FakeDialogService : Avgit.App.Services.IDialogService
     public Task<string?> PromptAsync(string title, string label, string initial = "")
         => Task.FromResult(PromptResponses.Count > 0 ? PromptResponses.Dequeue() : null);
 
+    public Queue<string?> SecretResponses { get; } = new();
+
+    public Task<string?> PromptSecretAsync(string title, string label)
+        => Task.FromResult(SecretResponses.Count > 0 ? SecretResponses.Dequeue() : null);
+
     public Task<(string? Value, bool Flag)?> PromptWithCheckBoxAsync(string title, string label, string initial,
         string checkLabel, bool checkDefault = false)
         => Task.FromResult<(string? Value, bool Flag)?>(null);

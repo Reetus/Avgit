@@ -55,4 +55,22 @@
     <value>{0} was cancelled or timed out.</value>
     <comment>{0} = executable file name</comment>
   </data>
+  <data name="Ssh_KeyFileMissing" xml:space="preserve">
+    <value>Private key file not found: {0}</value>
+  </data>
+  <data name="Ssh_CertificateFileMissing" xml:space="preserve">
+    <value>Certificate file not found: {0}</value>
+  </data>
+  <data name="Ssh_KeyFormatUnsupported" xml:space="preserve">
+    <value>Unsupported private key format ({0}). Use an OpenSSH or PEM private key. Convert keys with: ssh-keygen -p -f "{1}" -m OPENSSH (or convert PuTTY .ppk keys with PuTTYgen).</value>
+  </data>
+  <data name="Ssh_PemEncryptedUnsupported" xml:space="preserve">
+    <value>This legacy PEM private key uses Proc-Type encryption, which is not supported. Convert it with: ssh-keygen -p -f "{0}" -m OPENSSH</value>
+  </data>
+  <data name="Ssh_KeyLoadFailed" xml:space="preserve">
+    <value>Could not load private key '{0}': {1}</value>
+  </data>
+  <data name="Ssh_PublicKeySkippedHint" xml:space="preserve">
+    <value>No usable public key was offered. Check that the configured key file exists, is an OpenSSH or PEM private key (not a .pub file or PuTTY .ppk), and that the passphrase is correct or the key is loaded in the SSH agent.</value>
+  </data>
 </root>

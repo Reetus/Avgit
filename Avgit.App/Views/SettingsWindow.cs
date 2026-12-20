@@ -15,7 +15,7 @@ public sealed class SettingsWindow : Window
     {
         Title = Strings.Common_Settings;
         Width = 640;
-        Height = 590;
+        Height = 625;
         CanResize = false;
         WindowStartupLocation = WindowStartupLocation.CenterOwner;
         Background = new SolidColorBrush(Color.Parse("#252526"));
@@ -53,10 +53,15 @@ public sealed class SettingsWindow : Window
                 ? Strings.Settings_TerminalPlaceholderWindows
                 : Strings.Settings_TerminalPlaceholderUnix
         };
+        var remoteGitBox = new TextBox
+        {
+            Text = settings.Settings.RemoteGitExecutable,
+            PlaceholderText = Strings.Settings_RemoteGitPlaceholder
+        };
 
         var grid = new Grid
         {
-            RowDefinitions = new RowDefinitions("Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,*,Auto"),
+            RowDefinitions = new RowDefinitions("Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,Auto,*,Auto"),
             ColumnDefinitions = new ColumnDefinitions("140,*"),
             Margin = new Thickness(18),
             RowSpacing = 10,
@@ -73,6 +78,7 @@ public sealed class SettingsWindow : Window
         AddRow(grid, 7, Strings.Settings_UntrackedFiles, untrackedBox);
         AddRow(grid, 8, Strings.Settings_Performance, commitGraphBox);
         AddRow(grid, 9, Strings.Settings_Updates, updatesBox);
+        AddRow(grid, 10, Strings.Settings_RemoteGit, remoteGitBox);
 
         var pathText = new TextBlock
         {
@@ -81,7 +87,7 @@ public sealed class SettingsWindow : Window
             Foreground = new SolidColorBrush(Color.Parse("#A0A0A0")),
             TextWrapping = TextWrapping.Wrap
         };
-        Grid.SetRow(pathText, 10);
+        Grid.SetRow(pathText, 11);
         Grid.SetColumnSpan(pathText, 2);
         grid.Children.Add(pathText);
 
@@ -171,6 +177,7 @@ public sealed class SettingsWindow : Window
             settings.Settings.MaintainCommitGraph = commitGraphBox.IsChecked == true;
             settings.Settings.CheckForUpdates = updatesBox.IsChecked == true;
             settings.Settings.TerminalShell = terminalBox.Text?.Trim() ?? string.Empty;
+            settings.Settings.RemoteGitExecutable = string.IsNullOrWhiteSpace(remoteGitBox.Text) ? "git" : remoteGitBox.Text!.Trim();
             settings.Save();
             vm.ReloadGit();
 
@@ -178,7 +185,7 @@ public sealed class SettingsWindow : Window
         };
         buttons.Children.Add(cancel);
         buttons.Children.Add(save);
-        Grid.SetRow(buttons, 12);
+        Grid.SetRow(buttons, 13);
         Grid.SetColumnSpan(buttons, 2);
         grid.Children.Add(buttons);
 

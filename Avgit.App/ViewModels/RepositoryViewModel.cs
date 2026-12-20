@@ -1,5 +1,6 @@
 using System.Collections.ObjectModel;
 using System.Diagnostics;
+using System.Text;
 using System.Windows.Input;
 using Avalonia.Threading;
 using Avgit.App.Services;
@@ -21,6 +22,9 @@ public sealed partial class RepositoryViewModel : ObservableObject, IDisposable
     private readonly List<string> _loadErrors = [];
     private bool _captureLoadErrors;
     private FileSystemWatcher? _watcher;
+    private CancellationTokenSource? _remotePollCts;
+    private string? _lastRemoteStatusSignature;
+    private string? _lastRemoteHeadSignature;
     private int _watchGeneration;
     private int _refsDirty;
     private bool _disposed;
@@ -92,7 +96,7 @@ public sealed partial class RepositoryViewModel : ObservableObject, IDisposable
         Settings = settings;
         Dialogs = dialogs;
         Path = path;
-        Name = System.IO.Path.GetFileName(path.TrimEnd(System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar));
+        Name = handler.Host.GetFileName(handler.Host.NormalizePath(path));
         if (string.IsNullOrWhiteSpace(Name))
         {
             Name = path;
@@ -106,11 +110,15 @@ public sealed partial class RepositoryViewModel : ObservableObject, IDisposable
                 row.SetWorktreeBranches(_worktreeBranches);
             }
         };
-        IsLinkedWorktree = !string.Equals(GitRepoHandler.GetGitDir(path), GitRepoHandler.GetCommonGitDir(path),
-            AppSettingsService.PathComparison);
-        RepoTypeText = IsLinkedWorktree ? Strings.Repo_RepoTypeLinkedWorktree : "Git";
+        if (!handler.Host.IsRemote)
+        {
+            IsLinkedWorktree = !string.Equals(GitRepoHandler.GetGitDir(path), GitRepoHandler.GetCommonGitDir(path),
+                handler.Host.PathComparison);
+            RepoTypeText = IsLinkedWorktree ? Strings.Repo_RepoTypeLinkedWorktree : "Git";
+        }
+
         // Tests may wrap the handler; Advanced Git then gets its own instance.
-        Advanced = new AdvancedGitService(handler as GitRepoHandler ?? new GitRepoHandler(handler.ExecutablePath), path);
+        Advanced = new AdvancedGitService(handler as GitRepoHandler ?? new GitRepoHandler(handler.Host, handler.ExecutablePath), path);
         if (handler is GitRepoHandler git)
         {
             git.SshCommand = settings.Settings.GitSshCommand;
@@ -215,10 +223,18 @@ public sealed partial class RepositoryViewModel : ObservableObject, IDisposable
 
     public string Path { get; }
     public string Name { get; }
-    public string RepoTypeText { get; }
+    public IGitHost Host => Handler.Host;
+    public string CacheKey => Host.IsRemote ? Host.Id + "|" + Path : Path;
+
+    /// <summary>The host location for a remote tab; null for a local repository.</summary>
+    public RemoteRepositorySetting? RemoteLocation { get; set; }
+
+    [ObservableProperty]
+    public partial string RepoTypeText { get; private set; } = "Git";
 
     /// <summary>This tab is a linked worktree (created by <c>git worktree add</c>), not the main one.</summary>
-    public bool IsLinkedWorktree { get; }
+    [ObservableProperty]
+    public partial bool IsLinkedWorktree { get; private set; }
 
     /// <summary>The main worktree's folder, shown when this tab is a linked worktree.</summary>
     [ObservableProperty]
@@ -1255,6 +1271,13 @@ public sealed partial class RepositoryViewModel : ObservableObject, IDisposable
             Worktrees.Add(new WorktreeEntry(worktree, IsSamePath(worktree.Path, Path), isMain: i == 0));
         }
 
+        var linked = refs.Worktrees.Count > 0 && !IsSamePath(refs.Worktrees[0].Path, Path);
+        if (linked != IsLinkedWorktree)
+        {
+            IsLinkedWorktree = linked;
+            RepoTypeText = linked ? Strings.Repo_RepoTypeLinkedWorktree : "Git";
+        }
+
         MainWorktreePath = IsLinkedWorktree && Worktrees.Count > 0 ? Worktrees[0].Path : string.Empty;
         var worktreeBranches = Branches.Where(b => b.IsInOtherWorktree).Select(b => b.Name).ToHashSet(StringComparer.Ordinal);
         if (!worktreeBranches.SetEquals(_worktreeBranches))
@@ -1384,7 +1407,7 @@ public sealed partial class RepositoryViewModel : ObservableObject, IDisposable
             return;
         }
 
-        IReadOnlyList<HistoryRow>? cached = HistoryCacheStore.TryLoad(Path);
+        IReadOnlyList<HistoryRow>? cached = HistoryCacheStore.TryLoad(CacheKey);
         if (cached is null || cached.Count == 0)
         {
             return;
@@ -1445,7 +1468,7 @@ public sealed partial class RepositoryViewModel : ObservableObject, IDisposable
             IsShowingCachedHistory = false;
             if (IsUnfilteredHistory)
             {
-                HistoryCacheStore.Save(Path, page.Rows, HistoryPageSize);
+                HistoryCacheStore.Save(CacheKey, page.Rows, HistoryPageSize);
             }
 
             var selectTip = _selectTipAfterLog;
@@ -1753,9 +1776,9 @@ public sealed partial class RepositoryViewModel : ObservableObject, IDisposable
             if (files.Count == 0 && file.Status != PathState.Removed && stash is null)
             {
                 var abs = file.FullPath;
-                if (File.Exists(abs))
+                if (await Host.FileExistsAsync(abs, cts.Token).ConfigureAwait(true))
                 {
-                    FileDiff content = SyntheticDiff.CreateContentFile(file.RelativePath, abs, env);
+                    FileDiff content = await CreateContentDiffAsync(file.RelativePath, abs, env, cts.Token).ConfigureAwait(true);
                     content.State = file.Status;
                     files.Add(content);
                 }
@@ -2092,7 +2115,28 @@ public sealed partial class RepositoryViewModel : ObservableObject, IDisposable
         OnPropertyChanged(nameof(HasUnresolvedConflicts));
         OnPropertyChanged(nameof(CanCommit));
 
+        _lastRemoteStatusSignature = BuildStatusSignature(snapshot);
+        _lastRemoteHeadSignature = BuildHeadSignature(snapshot.Summary);
         await ReloadCurrentDiffAsync().ConfigureAwait(true);
+    }
+
+    private static string BuildHeadSignature(RepoSummary summary)
+        => $"{summary.Branch}|{summary.HeadId}|{summary.Upstream}|{summary.Ahead}|{summary.Behind}|{(int)summary.Operations}";
+
+    private static string BuildStatusSignature(StatusSnapshot snapshot)
+    {
+        var builder = new StringBuilder(BuildHeadSignature(snapshot.Summary));
+        foreach (ChangedFile file in snapshot.Staged)
+        {
+            builder.Append("|S:").Append(file.RelativePath).Append(':').Append((int)file.Status);
+        }
+
+        foreach (ChangedFile file in snapshot.Unstaged)
+        {
+            builder.Append("|U:").Append(file.RelativePath).Append(':').Append((int)file.Status);
+        }
+
+        return builder.ToString();
     }
 
     /// <summary>
@@ -2162,8 +2206,9 @@ public sealed partial class RepositoryViewModel : ObservableObject, IDisposable
         }
     }
 
-    private static bool IsUntrackedFolder(ChangedFile file)
-        => file.Status == PathState.Untracked && (file.RelativePath.EndsWith('/') || Directory.Exists(file.FullPath));
+    private bool IsUntrackedFolder(ChangedFile file)
+        => file.Status == PathState.Untracked
+           && (file.RelativePath.EndsWith('/') || (!Host.IsRemote && Directory.Exists(file.FullPath)));
 
     private async Task LoadWorkingDiffAsync(ChangedFile file, bool staged)
     {
@@ -2183,7 +2228,7 @@ public sealed partial class RepositoryViewModel : ObservableObject, IDisposable
             {
                 // With "show files inside untracked folders" off, git reports a new
                 // folder as one entry; summarise it rather than diffing a directory.
-                var count = await Task.Run(() => CountFiles(file.FullPath, 10_000)).ConfigureAwait(true);
+                var count = await Host.CountFilesAsync(file.FullPath, 10_000, cts.Token).ConfigureAwait(true);
                 if (generation != _workingDiffGeneration)
                 {
                     return;
@@ -2198,7 +2243,7 @@ public sealed partial class RepositoryViewModel : ObservableObject, IDisposable
             string? signature = null;
             if (file.Status == PathState.Unchanged)
             {
-                files = [SyntheticDiff.CreateContentFile(file.RelativePath, file.FullPath, env)];
+                files = [await CreateContentDiffAsync(file.RelativePath, file.FullPath, env, cts.Token).ConfigureAwait(true)];
             }
             else
             {
@@ -2234,9 +2279,10 @@ public sealed partial class RepositoryViewModel : ObservableObject, IDisposable
                 return;
             }
 
-            if (files.Count == 0 && file.Status != PathState.Removed && file.Status != PathState.Untracked && File.Exists(file.FullPath))
+            if (files.Count == 0 && file.Status != PathState.Removed && file.Status != PathState.Untracked
+                && await Host.FileExistsAsync(file.FullPath, cts.Token).ConfigureAwait(true))
             {
-                FileDiff content = SyntheticDiff.CreateContentFile(file.RelativePath, file.FullPath, env);
+                FileDiff content = await CreateContentDiffAsync(file.RelativePath, file.FullPath, env, cts.Token).ConfigureAwait(true);
                 content.State = file.Status;
                 files.Add(content);
             }
@@ -2260,16 +2306,18 @@ public sealed partial class RepositoryViewModel : ObservableObject, IDisposable
         }
     }
 
-    private static int CountFiles(string directory, int cap)
+    private const int SyntheticDiffMaxBytes = 2 * 1024 * 1024;
+
+    private async Task<FileDiff> CreateContentDiffAsync(string relativePath, string fullPath, DiffSetup env,
+        CancellationToken cancellationToken)
     {
-        try
+        if (!Host.IsRemote)
         {
-            return Directory.EnumerateFiles(directory, "*", SearchOption.AllDirectories).Take(cap).Count();
+            return SyntheticDiff.CreateContentFile(relativePath, fullPath, env);
         }
-        catch (Exception)
-        {
-            return 0;
-        }
+
+        HostFileResult file = await Host.ReadFileAsync(fullPath, SyntheticDiffMaxBytes, cancellationToken).ConfigureAwait(true);
+        return SyntheticDiff.CreateContentFile(relativePath, file.Data, env, truncatedFile: file.TooLarge);
     }
 
     private static List<FileDiff> ParseDiff(string raw, DiffSetup env)
@@ -2286,12 +2334,25 @@ public sealed partial class RepositoryViewModel : ObservableObject, IDisposable
     }
 
     private string FullPathOf(string relativePath)
-        => System.IO.Path.Combine(Path, relativePath.Replace('/', System.IO.Path.DirectorySeparatorChar));
+        => Host.CombinePath(Path, relativePath);
 
     private async Task<ImageBytes> ReadImageAsync(ImageOrigin origin, CancellationToken cancellationToken)
     {
         if (origin.FilePath is { } file)
         {
+            if (Host.IsRemote)
+            {
+                HostFileResult remoteFile = await Host.ReadFileAsync(file, DiffImages.MaxBytes, cancellationToken).ConfigureAwait(true);
+                if (remoteFile.Data is null)
+                {
+                    return new ImageBytes(null, Strings.Repo_ImageFileNoLongerExists);
+                }
+
+                return remoteFile.TooLarge
+                    ? new ImageBytes(null, string.Format(Strings.Repo_ImageTooLargeToPreviewOver, DiffImages.FormatSize(DiffImages.MaxBytes)))
+                    : new ImageBytes(remoteFile.Data);
+            }
+
             return await Task.Run(() =>
             {
                 try
@@ -2373,8 +2434,8 @@ public sealed partial class RepositoryViewModel : ObservableObject, IDisposable
     private ChangedFile MakeRecord(string filePath, bool staged) => new()
     {
         RelativePath = filePath,
-        FileName = System.IO.Path.GetFileName(filePath),
-        FullPath = System.IO.Path.Combine(Path, filePath.Replace('/', System.IO.Path.DirectorySeparatorChar)),
+        FileName = Host.GetFileName(filePath),
+        FullPath = Host.CombinePath(Path, filePath),
         Area = staged ? ChangeArea.Index : ChangeArea.WorkTree,
         Status = PathState.Edited,
         Included = true
@@ -2449,7 +2510,7 @@ public sealed partial class RepositoryViewModel : ObservableObject, IDisposable
         }
     }
 
-    private static string DescribeDiscard(IReadOnlyCollection<ChangedFile> files)
+    private string DescribeDiscard(IReadOnlyCollection<ChangedFile> files)
     {
         // An untracked folder entry deletes everything inside it; say so.
         var folders = files.Count(IsUntrackedFolder);
@@ -3225,20 +3286,7 @@ public sealed partial class RepositoryViewModel : ObservableObject, IDisposable
         await HandleOperationResultAsync(Strings.Repo_DeleteBranchTitle, result, reloadAll: true).ConfigureAwait(true);
     }
 
-    private static bool IsSamePath(string a, string b)
-    {
-        static string Normalize(string path)
-            => System.IO.Path.GetFullPath(path).TrimEnd(System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar);
-
-        try
-        {
-            return string.Equals(Normalize(a), Normalize(b), AppSettingsService.PathComparison);
-        }
-        catch (Exception ex) when (ex is ArgumentException or NotSupportedException or PathTooLongException)
-        {
-            return false;
-        }
-    }
+    private bool IsSamePath(string a, string b) => Host.PathEquals(a, b);
 
     /// <summary>
     /// A sibling of the main worktree named after the repository and branch,
@@ -3246,16 +3294,20 @@ public sealed partial class RepositoryViewModel : ObservableObject, IDisposable
     /// </summary>
     internal string SuggestWorktreePath(string branch)
     {
-        var main = Worktrees.FirstOrDefault()?.Path ?? Path;
-        main = main.TrimEnd(System.IO.Path.DirectorySeparatorChar, System.IO.Path.AltDirectorySeparatorChar);
-        var parent = System.IO.Path.GetDirectoryName(main) ?? main;
+        var main = Host.NormalizePath(Worktrees.FirstOrDefault()?.Path ?? Path);
+        var parent = Host.GetDirectoryName(main) ?? main;
         var invalid = System.IO.Path.GetInvalidFileNameChars();
         var safe = new string([.. branch.Select(c => c == '/' || c == '\\' || invalid.Contains(c) ? '-' : c)]);
-        var baseName = $"{System.IO.Path.GetFileName(main)}-{safe}";
-        var candidate = System.IO.Path.Combine(parent, baseName);
+        var baseName = $"{Host.GetFileName(main)}-{safe}";
+        var candidate = Host.CombinePath(parent, baseName);
+        if (Host.IsRemote)
+        {
+            return candidate;
+        }
+
         for (var n = 2; Directory.Exists(candidate) || File.Exists(candidate); n++)
         {
-            candidate = System.IO.Path.Combine(parent, $"{baseName}-{n}");
+            candidate = Host.CombinePath(parent, $"{baseName}-{n}");
         }
 
         return candidate;
@@ -3875,7 +3927,18 @@ public sealed partial class RepositoryViewModel : ObservableObject, IDisposable
 
     private void StartWatcher()
     {
-        if (_watcher is not null || _disposed)
+        if (_disposed)
+        {
+            return;
+        }
+
+        if (Host.IsRemote)
+        {
+            StartRemotePolling();
+            return;
+        }
+
+        if (_watcher is not null)
         {
             return;
         }
@@ -4099,6 +4162,92 @@ public sealed partial class RepositoryViewModel : ObservableObject, IDisposable
         {
             _watcher?.Dispose();
             _watcher = null;
+            StopRemotePolling();
+        }
+    }
+
+    /// <summary>
+    /// Remote repositories have no local filesystem watcher. Poll status on a
+    /// modest interval while the tab is active and refresh history/refs when HEAD
+    /// or another ref summary field changes.
+    /// </summary>
+    private void StartRemotePolling()
+    {
+        if (_remotePollCts is not null || _disposed)
+        {
+            return;
+        }
+
+        var cts = new CancellationTokenSource();
+        _remotePollCts = cts;
+        _ = PollRemoteAsync(cts.Token);
+    }
+
+    private void StopRemotePolling()
+    {
+        CancellationTokenSource? cts = Interlocked.Exchange(ref _remotePollCts, null);
+        if (cts is null)
+        {
+            return;
+        }
+
+        try
+        {
+            cts.Cancel();
+        }
+        finally
+        {
+            cts.Dispose();
+        }
+    }
+
+    private async Task PollRemoteAsync(CancellationToken cancellationToken)
+    {
+        try
+        {
+            while (!cancellationToken.IsCancellationRequested)
+            {
+                await Task.Delay(TimeSpan.FromSeconds(4), cancellationToken).ConfigureAwait(false);
+                if (_disposed || !_isActive || IsBusy || !Settings.Settings.AutoRefresh)
+                {
+                    continue;
+                }
+
+                StatusSnapshot snapshot = await Handler.GetStatusSnapshotAsync(Path, PathState.WorkingCopyMask, cancellationToken)
+                    .ConfigureAwait(false);
+                if (snapshot.Error is not null)
+                {
+                    continue;
+                }
+
+                var statusSignature = BuildStatusSignature(snapshot);
+                if (string.Equals(statusSignature, _lastRemoteStatusSignature, StringComparison.Ordinal))
+                {
+                    continue;
+                }
+
+                var headSignature = BuildHeadSignature(snapshot.Summary);
+                if (!string.Equals(headSignature, _lastRemoteHeadSignature, StringComparison.Ordinal))
+                {
+                    Interlocked.Exchange(ref _refsDirty, 1);
+                }
+
+                await Dispatcher.UIThread.InvokeAsync(() =>
+                {
+                    if (!_disposed)
+                    {
+                        _ = RefreshFromWatcherAsync();
+                    }
+                });
+            }
+        }
+        catch (OperationCanceledException)
+        {
+            // Tab closed, refresh disabled, or application shutting down.
+        }
+        catch
+        {
+            // A transient connection failure is retried on the next poll.
         }
     }
 
@@ -4112,6 +4261,7 @@ public sealed partial class RepositoryViewModel : ObservableObject, IDisposable
         _disposed = true;
         _watcher?.Dispose();
         _watcher = null;
+        StopRemotePolling();
         _commitSelectionCts?.Cancel();
         _commitDiffCts?.Cancel();
         _workingDiffCts?.Cancel();
@@ -4119,12 +4269,36 @@ public sealed partial class RepositoryViewModel : ObservableObject, IDisposable
 
     private void OpenTerminal()
     {
-        var error = TerminalLauncher.Launch(Path, Settings.Settings.TerminalShell);
+        var error = Host.IsRemote
+            ? TerminalLauncher.LaunchRemote(Host, Path, Settings.Settings.TerminalShell)
+            : TerminalLauncher.Launch(Path, Settings.Settings.TerminalShell);
         StatusMessage = error ?? Strings.Repo_StatusOpenedTerminal;
     }
 
     private void OpenInExplorer()
     {
+        if (Host is WslGitHost wsl && OperatingSystem.IsWindows())
+        {
+            try
+            {
+                var unc = "\\\\wsl.localhost\\" + wsl.Distribution + "\\"
+                          + Path.TrimStart('/').Replace('/', '\\');
+                Process.Start(new ProcessStartInfo { FileName = unc, UseShellExecute = true });
+            }
+            catch (Exception ex)
+            {
+                StatusMessage = ex.Message;
+            }
+
+            return;
+        }
+
+        if (Host.IsRemote)
+        {
+            StatusMessage = string.Format(Strings.Repo_StatusRemoteFolder, Path);
+            return;
+        }
+
         try
         {
             Process.Start(new ProcessStartInfo { FileName = Path, UseShellExecute = true });
@@ -4140,6 +4314,12 @@ public sealed partial class RepositoryViewModel : ObservableObject, IDisposable
         ChangedFile? file = SelectedUnstagedFile ?? SelectedStagedFile ?? SelectedCommitFile;
         if (file is null)
         {
+            return;
+        }
+
+        if (Host.IsRemote)
+        {
+            StatusMessage = string.Format(Strings.Repo_StatusRemoteFile, file.FullPath);
             return;
         }
 

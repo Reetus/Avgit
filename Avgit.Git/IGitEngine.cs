@@ -11,6 +11,7 @@ namespace Avgit.Git;
 /// </summary>
 public interface IGitEngine
 {
+    IGitHost Host { get; }
     string ExecutablePath { get; }
     string? LastError { get; }
     void ClearLastError();
@@ -136,16 +137,68 @@ public interface IGitEngine
 /// <summary>A repository found on disk: its work-tree root and an engine of its own.</summary>
 public sealed record GitRepository(string Root, GitRepoHandler Engine);
 
-/// <summary>Finds repositories and creates engines that use one git executable.</summary>
-public sealed class GitManager(string gitExecutable = "git")
+/// <summary>Finds repositories and creates engines that use one git executable on one host.</summary>
+public sealed class GitManager
 {
-    public string ExecutablePath { get; } = gitExecutable;
+    public GitManager(string gitExecutable = "git") : this(new LocalGitHost(), gitExecutable)
+    {
+    }
+
+    public GitManager(IGitHost host, string gitExecutable = "git")
+    {
+        Host = host;
+        ExecutablePath = gitExecutable;
+        Git = new GitRepoHandler(host, gitExecutable);
+    }
+
+    public IGitHost Host { get; }
+    public string ExecutablePath { get; }
 
     /// <summary>An engine for work outside any open repository, such as clone and init.</summary>
-    public GitRepoHandler Git { get; } = new(gitExecutable);
+    public GitRepoHandler Git { get; }
 
     /// <summary>Creates an isolated engine so each open repository has its own error state.</summary>
-    public GitRepoHandler CreateEngine() => new(ExecutablePath);
+    public GitRepoHandler CreateEngine() => new(Host, ExecutablePath);
+
+    /// <summary>Host-aware repository lookup; works over SSH and WSL as well as locally.</summary>
+    public async Task<GitRepository?> OpenAsync(string path, CancellationToken cancellationToken = default)
+    {
+        if (string.IsNullOrWhiteSpace(path))
+        {
+            return null;
+        }
+
+        var candidate = Host.NormalizePath(path);
+        if (!Host.IsRemote)
+        {
+            if (!Directory.Exists(candidate))
+            {
+                return null;
+            }
+
+            var localRoot = FindRepositoryRoot(candidate);
+            return localRoot is null ? null : new GitRepository(localRoot, CreateEngine());
+        }
+
+        GitRepoHandler engine = CreateEngine();
+        ProcessResult result = await engine.RunAsync(candidate, ["rev-parse", "--show-toplevel"], null, cancellationToken)
+            .ConfigureAwait(false);
+        if (!result.Success || string.IsNullOrWhiteSpace(result.Output))
+        {
+            // Exit 125 comes from the remote cd shim (missing folder), 128 is git's
+            // "not a repository". Other failures (connection, authentication) are
+            // surfaced to the caller instead of looking like a missing repository.
+            if (!result.Success && result.ExitCode is 125 or 128 or 129)
+            {
+                return null;
+            }
+
+            throw new InvalidOperationException(result.Combined);
+        }
+
+        var root = Host.NormalizePath(result.Output.Trim());
+        return new GitRepository(root, engine);
+    }
 
     /// <summary>
     /// Opens the repository containing <paramref name="path"/> (the path itself or

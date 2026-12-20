@@ -115,13 +115,13 @@ public sealed class AdvancedGitService(GitRepoHandler git, string path)
 
         // `git rm` leaves the module's repository under .git/modules; removing
         // it allows the same path to be added again later.
-        var modules = System.IO.Path.Combine(GitDir(Path), "modules",
-            path.Replace('/', System.IO.Path.DirectorySeparatorChar));
+        var gitDir = await _git.GetGitDirPathAsync(Path).ConfigureAwait(false);
+        var modules = _git.Host.CombinePath(_git.Host.CombinePath(gitDir, "modules"), path);
         try
         {
-            if (Directory.Exists(modules))
+            if (await _git.Host.DirectoryExistsAsync(modules).ConfigureAwait(false))
             {
-                Directory.Delete(modules, recursive: true);
+                await _git.Host.DeleteAsync(modules).ConfigureAwait(false);
             }
         }
         catch
@@ -283,7 +283,7 @@ public sealed class AdvancedGitService(GitRepoHandler git, string path)
             return [];
         }
 
-        return GitRepoHandler.ParseWorktrees(result.Output);
+        return GitRepoHandler.ParseWorktrees(result.Output, _git.Host.NormalizePath);
     }
 
     /// <summary>With <paramref name="branch"/>, creates it at <paramref name="startPoint"/>; otherwise checks out the start point.</summary>
@@ -337,9 +337,9 @@ public sealed class AdvancedGitService(GitRepoHandler git, string path)
                 continue;
             }
 
-            stages[name] = System.IO.Path.IsPathRooted(path)
-                ? path
-                : System.IO.Path.GetFullPath(System.IO.Path.Combine(Path, path));
+            stages[name] = _git.Host.IsPathRooted(path)
+                ? _git.Host.NormalizePath(path)
+                : _git.Host.CombinePath(Path, path);
         }
 
         return stages;
@@ -361,10 +361,50 @@ public sealed class AdvancedGitService(GitRepoHandler git, string path)
     }
     public Task<ProcessResult> SparseCheckoutDisableAsync() => RunAsync("sparse-checkout", "disable");
 
-    public Task<ProcessResult> ApplyPatchAsync(string file) => RunAsync("apply", file);
+    public async Task<ProcessResult> ApplyPatchAsync(string file)
+    {
+        // The patch was saved on the client; send its contents as stdin so it
+        // works when git runs on a remote host too.
+        string patch;
+        try
+        {
+            patch = await File.ReadAllTextAsync(file).ConfigureAwait(false);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return new ProcessResult(-1, string.Empty, ex.Message);
+        }
 
-    public Task<ProcessResult> CreateArchiveAsync(string revision, string outputPath, string format = "zip")
-        => RunAsync("archive", "--format=" + format, "--output=" + outputPath, revision);
+        return await RunAsync(["apply"], patch).ConfigureAwait(false);
+    }
+
+    public async Task<ProcessResult> CreateArchiveAsync(string revision, string outputPath, string format = "zip")
+    {
+        if (!_git.Host.IsRemote)
+        {
+            return await RunAsync("archive", "--format=" + format, "--output=" + outputPath, revision).ConfigureAwait(false);
+        }
+
+        // The archive is written to the client's save location, so for a remote
+        // repository stream the bytes back instead of passing a local path to git.
+        const long limit = 512L * 1024 * 1024;
+        BinaryProcessResult result = await _git.Host.RunBytesAsync(_git.ExecutablePath, Path,
+            ["--no-pager", "archive", "--format=" + format, revision], limit).ConfigureAwait(false);
+        if (!result.Success)
+        {
+            return new ProcessResult(result.ExitCode, string.Empty, result.Error);
+        }
+
+        try
+        {
+            await File.WriteAllBytesAsync(outputPath, result.Output).ConfigureAwait(false);
+            return new ProcessResult(0, string.Empty, string.Empty);
+        }
+        catch (Exception ex) when (ex is IOException or UnauthorizedAccessException)
+        {
+            return new ProcessResult(-1, string.Empty, ex.Message);
+        }
+    }
 
     // Diagnostics ----------------------------------------------------------
     public async Task<IReadOnlyList<ReflogEntry>> GetReflogAsync(int limit = 100)
@@ -457,9 +497,9 @@ public sealed class AdvancedGitService(GitRepoHandler git, string path)
         }
 
         var hooks = relative.Output.Trim();
-        return System.IO.Path.IsPathRooted(hooks)
-            ? hooks
-            : System.IO.Path.GetFullPath(System.IO.Path.Combine(Path, hooks));
+        return _git.Host.IsPathRooted(hooks)
+            ? _git.Host.NormalizePath(hooks)
+            : _git.Host.CombinePath(Path, hooks);
     }
 
     public Task<ProcessResult> CherryPickAsync(string revision) => RunAsync("cherry-pick", revision);

@@ -4,6 +4,7 @@ using Avalonia.Controls.Primitives;
 using Avalonia.Input;
 using Avalonia.Interactivity;
 using Avalonia.Markup.Xaml;
+using Avalonia.Threading;
 using Avalonia.VisualTree;
 using Avgit.App.ViewModels;
 
@@ -15,10 +16,13 @@ public partial class MainWindow : Window
     private const double TabWheelStep = 90;
 
     private ScrollViewer? _tabScroller;
+    private MainWindowViewModel? _attachedViewModel;
 
     public MainWindow()
     {
         InitializeComponent();
+        DataContextChanged += (_, _) => AttachViewModel(DataContext as MainWindowViewModel);
+        AttachViewModel(DataContext as MainWindowViewModel);
         if (this.FindControl<ListBox>("RepositoryTabs") is { } tabs)
         {
             tabs.AddHandler(
@@ -146,6 +150,111 @@ public partial class MainWindow : Window
             var window = new SettingsWindow(vm.SettingsService, vm);
             await window.ShowDialog(this);
         }
+    }
+
+    public async Task ShowSourcesAsync()
+    {
+        if (DataContext is MainWindowViewModel vm)
+        {
+            var window = new SourcesWindow(vm.SettingsService, vm);
+            await window.ShowDialog(this);
+        }
+    }
+
+    private void AttachViewModel(MainWindowViewModel? vm)
+    {
+        if (ReferenceEquals(_attachedViewModel, vm))
+        {
+            return;
+        }
+
+        if (_attachedViewModel is not null)
+        {
+            _attachedViewModel.SourcesChanged -= OnSourcesChanged;
+        }
+
+        _attachedViewModel = vm;
+        if (vm is null)
+        {
+            return;
+        }
+
+        vm.SourcesChanged += OnSourcesChanged;
+        BuildSourceMenu(vm);
+    }
+
+    private void OnSourcesChanged()
+    {
+        if (Dispatcher.UIThread.CheckAccess())
+        {
+            BuildSourceMenu(_attachedViewModel);
+        }
+        else
+        {
+            Dispatcher.UIThread.Post(() => BuildSourceMenu(_attachedViewModel));
+        }
+    }
+
+    private void BuildSourceMenu(MainWindowViewModel? vm)
+    {
+        MenuItem? menu = this.FindControl<MenuItem>("SourceMenu");
+        if (menu is null || vm is null)
+        {
+            return;
+        }
+
+        menu.Items.Clear();
+
+        void AddOption(ItemCollection items, SourceOption option)
+        {
+            var item = new MenuItem
+            {
+                Header = option.Name,
+                ToggleType = MenuItemToggleType.Radio,
+                IsChecked = string.Equals(option.Id, vm.SelectedSource.Id, StringComparison.Ordinal)
+            };
+            item.Click += (_, _) => vm.SelectSource(option);
+            items.Add(item);
+        }
+
+        SourceOption local = vm.Sources.FirstOrDefault(s => !s.IsRemote) ?? new SourceOption();
+        AddOption(menu.Items, local);
+        menu.Items.Add(new Separator());
+
+        var wslMenu = new MenuItem { Header = Strings.Main_SourceWsl };
+        foreach (SourceOption option in vm.Sources.Where(s => s.Kind == "wsl"))
+        {
+            AddOption(wslMenu.Items, option);
+        }
+
+        if (wslMenu.Items.Count == 0)
+        {
+            wslMenu.Items.Add(new MenuItem { Header = Strings.Main_NoWslSources, IsEnabled = false });
+        }
+
+        menu.Items.Add(wslMenu);
+
+        var sshMenu = new MenuItem { Header = Strings.Main_SourceSsh };
+        foreach (SourceOption option in vm.Sources.Where(s => s.Kind == "ssh"))
+        {
+            AddOption(sshMenu.Items, option);
+        }
+
+        if (sshMenu.Items.Count == 0)
+        {
+            sshMenu.Items.Add(new MenuItem { Header = Strings.Main_NoSshSources, IsEnabled = false });
+        }
+
+        menu.Items.Add(sshMenu);
+        menu.Items.Add(new Separator());
+
+        var manage = new MenuItem { Header = Strings.Main_ManageSources };
+        manage.Click += async (_, _) => await ShowSourcesAsync();
+        menu.Items.Add(manage);
+
+        var test = new MenuItem { Header = Strings.Main_TestCurrentSource };
+        test.Click += async (_, _) => await vm.TestSelectedSourceAsync();
+        menu.Items.Add(test);
     }
 
     private void OnRepositoryTabsPointerPressed(object? sender, PointerPressedEventArgs e)

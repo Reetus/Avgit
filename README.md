@@ -11,6 +11,7 @@ Inspired by Sourcetree. Avgit is an independent project and is not affiliated wi
 ## Features
 
 - Open, clone (including blobless partial clones) and initialise repositories, with a recent-repository list.
+- **Remote repositories:** open, clone and initialise repositories on local **WSL** distributions or remote POSIX machines over **SSH**, and use the same day-to-day Git operations (history, diffs, staging, commits, branches, tags, stashes, remotes, fetch/pull/push, worktrees, merges/rebase/cherry-pick/revert, interactive rebase, advanced Git tools and hooks). The **Source** menu chooses the default Local / WSL / SSH source and includes **Manage sources...** for SSH and WSL profiles; Open, Clone and Create each start with a source picker (preselected from the Source menu) so the source is always visible. SSH profiles support OpenSSH config/keys/agent, private key files (OpenSSH and RSA/EC PEM; encrypted PKCS#8 supported) with passphrase prompts, certificate + key, password, and agent-only authentication; passwords and passphrases are prompted when connecting and are never written to settings. Legacy Proc-Type encrypted PEM and PuTTY `.ppk` keys report conversion instructions (`ssh-keygen -p -f <key> -m OPENSSH`). Unknown host keys show their SHA256 fingerprint and can be trusted into `known_hosts`; changed host keys are refused. SSH uses a managed .NET client with one multiplexed connection per host; no server or helper needs to be installed on the remote machine. Remote hosts use their own git installation, config, credentials, hooks and signing keys. Remote tabs are remembered alongside local ones (referencing their saved source), auto-refresh polls instead of using a filesystem watcher, and the Terminal button opens a local SSH or WSL session in the repository folder.
 - Multiple repositories open at once in closable tabs above the toolbar; `+` opens the home/recent-repositories screen, `Ctrl+T` returns home, `Ctrl+W` closes the current tab and `Ctrl+Tab` cycles repositories.
 - Commit history with a rendered **commit graph** (lanes, merge edges, branch colours).
 - Commit details, changed-file list and per-file diffs.
@@ -58,6 +59,7 @@ The Git engine shells out to `git` using explicit argument lists. Git terminal p
 - Interactive rebase over ranges containing merge commits (linear ranges and root rewrites are supported; non-interactive rebase with `--rebase-merges` is available).
 - Drag-and-drop reordering of tabs or rebase rows (rebase rows have up/down controls).
 - A full credential/key manager (SSH key generation, an SSH command and a credential helper are supported).
+- Remote hosts are POSIX (WSL, Linux/macOS over SSH); a Windows machine over SSH is not supported. Remote auto-refresh polls status every few seconds instead of watching files. Open file/folder actions cannot launch local applications on a remote path (WSL can open its folder through `\\wsl.localhost`); use the terminal or a remote editor. External diff/merge and custom commands run on the remote host, and exporting an archive from a remote repository is capped at 512 MB.
 - Repository groups/folders in the home screen; recents remain a flat list.
 - Keyboard shortcuts/output panes for custom actions (saved actions are available from the Advanced Git window).
 - Exporting a merge commit as a single `format-patch` file (Git omits merges; Avgit reports this instead of writing a parent patch).
@@ -82,15 +84,16 @@ Avgit.slnx             Solution
 ### Layers
 
 - **Avgit.Core** has no UI or process dependencies (only CommunityToolkit.Mvvm for observable models). It owns the models (`HistoryRow`, `CommitRecord`, `RefBadge`, `FileDiff`/`Hunk`/`HunkLine`, `ChangedFile`, `RepoSummary`, `GraphRow`/`GraphEdge`), the diff parser, hunk-patch generation and the commit-graph layout (`CommitGraphBuilder`).
-- **Avgit.Git** owns the `IGitEngine` contract, `GitRepoHandler`, `GitManager` (opens a repository from any folder inside it), `ProcessRunner` and `PushOutcome`. All Git commands, status parsing, log formatting, diff invocation and patch application live here.
+- **Avgit.Git** owns the `IGitEngine` contract, `GitRepoHandler`, `GitManager` (opens a repository from any folder inside it), `ProcessRunner`, `PushOutcome` and the host layer (`IGitHost`, `LocalGitHost`, `WslGitHost`, `SshGitHost`). All Git commands, status parsing, log formatting, diff invocation, patch application, remote file operations and path handling live here.
 - **Avgit.App** is MVVM over Avalonia using CommunityToolkit.Mvvm (`[ObservableProperty]` partial properties). It contains no Git parsing logic.
 
 ## Requirements
 
 - .NET SDK 10.0 or later
 - Git 2.23 or later on `PATH` (configurable in Settings)
+- For remote repositories: a WSL distribution or an SSH account on a POSIX machine with Git 2.23+ and a POSIX `sh`/coreutils on `PATH`. No remote server component is required. SSH profiles can use the user's `~/.ssh/config`, keys, SSH agent and `known_hosts`, or an explicit private key, certificate, password or agent-only mode configured under **Source → Manage sources...**. Password/keyboard-interactive MFA beyond password auth is not supported by the managed SSH library; use keys, certificates or the agent for those servers.
 - Optional: `git-lfs`, `git-flow` (AVH edition) and/or `git-svn` for the corresponding Advanced Git tabs. git-svn also requires an initialized SVN bridge in the repository.
-- Optional: `ssh-keygen` for the Generate key button in Settings.
+- Optional: `ssh-keygen` for the Generate key button in Settings, and an `ssh` executable for opening interactive remote terminals.
 
 ## Build
 
@@ -239,6 +242,7 @@ The test suite covers:
 - Porcelain v2 status and `--name-status` parsing, including every unmerged state and in-progress merge/rebase/cherry-pick/revert detection.
 - Commit-graph layout: lane assignment, merges, colours, paging continuity, edge continuity over random histories, and a headless render check.
 - End-to-end Git operations against real temporary repositories (status, staging, commits, logs, diffs, branches, tags, stashes, merges, rebases, cherry-picks, clones).
+- Remote-host operations against a real WSL distribution when one is available (paths and quoting, remote file reads/writes/deletes, core Git operations, interactive rebase scripts, commit-graph detection, worktrees, clones, hooks and remote tab persistence); skipped when WSL is unavailable.
 - Push rejection handling: parsing of real `git push --porcelain` output, and recovery flows (pull with rebase or merge, force with lease, stale lease, server rejection) against a real remote.
 - Trim branches: `[gone]` upstream parsing, candidate filtering (current, worktree and never-pushed branches, last-commit age) and deleting merged (`-d`) and squash-merged (`-D`, after confirmation) branches against a real remote that deleted them.
 - Amend message handling, commit-selection races during refresh, and file-status selection stability.
@@ -315,6 +319,8 @@ Results are appended to `%TEMP%/avgit-perf.txt`, or to `AVGIT_PERF_OUT`.
 - Partial staging writes a computed unified patch to stdin and applies it with `git apply --cached` (or reverse for unstage/discard).
 - Pushes use `git push --porcelain`; `PushOutcome` classifies each rejected ref so the UI can offer the right recovery.
 - Git terminal prompts are disabled; the credential manager is forced non-interactive, while a configured credential helper still works. SSH agents/keys may still prompt. Each Git process is capped at 10 minutes and killed on timeout.
-- Custom commands and external diff/merge tools run through `cmd.exe /d /s /c` on Windows and `/bin/sh -c` elsewhere. The placeholders `{repo}`, `{file}` and `{sha}` are substituted before execution, so normal shell quoting rules for the platform apply.
+- Custom commands and external diff/merge tools run through `cmd.exe /d /s /c` on Windows and `/bin/sh -c` elsewhere. The placeholders `{repo}`, `{file}` and `{sha}` are substituted before execution, so normal shell quoting rules for the platform apply. On a remote host they run on that host.
+- Every repository is paired with an `IGitHost`. Local hosts run processes and file operations directly. `WslGitHost` runs POSIX shell scripts via `wsl.exe`. `SshGitHost` uses the managed `Tmds.Ssh` library: one `SshClient` per target multiplexes concurrent commands and file operations as SSH channels, with OpenSSH config support, `known_hosts` verification and non-interactive authentication through keys or the agent. Arguments and paths are single-quoted for the remote shell.
+- Remote file access (untracked and image diffs, discards, templates, hooks, interactive-rebase editor scripts and `.git` markers) goes through the host, so client path APIs and the client OS are never used for remote paths. Remote tabs poll status while active and refresh refs and history when HEAD or upstream state changes; local tabs keep using `FileSystemWatcher`.
 
 

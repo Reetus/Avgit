@@ -15,6 +15,8 @@ public interface IDialogService
     Task<string?> PickSaveFileAsync(string title, string defaultName);
     Task ShowTextAsync(string title, string text);
     Task<string?> PromptAsync(string title, string label, string initial = "");
+    /// <summary>Prompts for a password or passphrase with the input masked.</summary>
+    Task<string?> PromptSecretAsync(string title, string label);
     Task<(string? Value, bool Flag)?> PromptWithCheckBoxAsync(string title, string label, string initial, string checkLabel, bool checkDefault = false);
     Task<string?> EditTextAsync(string title, string label, string initial);
     Task<IReadOnlyList<RebasePlanItem>?> EditRebasePlanAsync(string title, IReadOnlyList<RebasePlanItem> commits);
@@ -124,6 +126,12 @@ public sealed class DialogService : IDialogService
 
     public Task<string?> PromptAsync(string title, string label, string initial = "")
         => ShowPromptAsync(title, label, initial, null, false);
+
+    public async Task<string?> PromptSecretAsync(string title, string label)
+    {
+        (string? Value, bool Flag)? result = await ShowPromptWithFlagAsync(title, label, string.Empty, null, false, secret: true);
+        return result?.Value;
+    }
 
     public async Task<(string? Value, bool Flag)?> PromptWithCheckBoxAsync(string title, string label, string initial, string checkLabel, bool checkDefault = false)
     {
@@ -393,7 +401,8 @@ public sealed class DialogService : IDialogService
         return result?.Value;
     }
 
-    private async Task<(string? Value, bool Flag)?> ShowPromptWithFlagAsync(string title, string label, string initial, string? checkLabel, bool checkDefault)
+    private async Task<(string? Value, bool Flag)?> ShowPromptWithFlagAsync(string title, string label, string initial,
+        string? checkLabel, bool checkDefault, bool secret = false)
     {
         if (Owner is null)
         {
@@ -407,6 +416,11 @@ public sealed class DialogService : IDialogService
         var panel = new StackPanel { Margin = new Thickness(18), Spacing = 12 };
         panel.Children.Add(new TextBlock { Text = label, Foreground = Brushes.White });
         var textBox = new TextBox { Text = initial, PlaceholderText = label };
+        if (secret)
+        {
+            textBox.PasswordChar = '•';
+        }
+
         panel.Children.Add(textBox);
 
         CheckBox? checkBox = null;

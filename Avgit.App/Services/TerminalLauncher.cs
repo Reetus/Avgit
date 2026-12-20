@@ -1,4 +1,5 @@
 using System.Diagnostics;
+using Avgit.Git;
 
 namespace Avgit.App.Services;
 
@@ -41,11 +42,146 @@ public static class TerminalLauncher
     {
         ProcessStartInfo? psi = BuildStartInfo(CurrentPlatform, directory, shellOverride,
             FindOnPath, Environment.GetEnvironmentVariable);
-        if (psi is null)
+        return psi is null ? Strings.Terminal_NoEmulatorFound : Start(psi);
+    }
+
+    /// <summary>
+    /// Opens a local terminal connected to a WSL distribution or SSH host in the
+    /// repository's directory. Returns an error message, or null on success.
+    /// </summary>
+    public static string? LaunchRemote(IGitHost host, string directory, string? shellOverride)
+    {
+        if (host is WslGitHost wsl)
         {
-            return Strings.Terminal_NoEmulatorFound;
+            if (!OperatingSystem.IsWindows())
+            {
+                return Strings.Repo_RemoteTerminalUnsupported;
+            }
+
+            var wslPsi = new ProcessStartInfo("wsl.exe") { UseShellExecute = true };
+            wslPsi.ArgumentList.Add("-d");
+            wslPsi.ArgumentList.Add(wsl.Distribution);
+            wslPsi.ArgumentList.Add("--cd");
+            wslPsi.ArgumentList.Add(directory);
+            return Start(wslPsi);
         }
 
+        if (host is not SshGitHost ssh)
+        {
+            return Strings.Repo_RemoteTerminalUnsupported;
+        }
+
+        var remote = "cd -- " + PosixShell.QuotePath(directory) + " && exec \"${SHELL:-/bin/sh}\" -l";
+        var sshPrefix = "ssh -t " + sshArguments(ssh.Target) + " ";
+        switch (CurrentPlatform)
+        {
+            case TerminalPlatform.Windows:
+                {
+                    var psi = new ProcessStartInfo("ssh.exe") { UseShellExecute = true };
+                    foreach (var arg in sshCliArgs(ssh.Target, remote))
+                    {
+                        psi.ArgumentList.Add(arg);
+                    }
+
+                    return Start(psi);
+                }
+
+            case TerminalPlatform.MacOS:
+                {
+                    var commandLine = sshPrefix + PosixShell.Quote(remote);
+                    var script = new ProcessStartInfo("osascript") { UseShellExecute = false };
+                    foreach (var line in new[]
+                             {
+                                 "tell application \"Terminal\"",
+                                 "activate",
+                                 $"do script \"{commandLine.Replace("\\", "\\\\").Replace("\"", "\\\"")}\"",
+                                 "end tell"
+                             })
+                    {
+                        script.ArgumentList.Add("-e");
+                        script.ArgumentList.Add(line);
+                    }
+
+                    return Start(script);
+                }
+
+            default:
+                {
+                    var keepOpen = sshPrefix + PosixShell.Quote(remote) + "; exec \"${SHELL:-/bin/sh}\" -l";
+                    return StartLinuxRemote(keepOpen);
+                }
+        }
+    }
+
+    private static string? StartLinuxRemote(string command)
+    {
+        (string Name, Func<string[]> Args)[] terminals =
+        [
+            ("x-terminal-emulator", () => ["-e", "/bin/sh", "-c", command]),
+            ("gnome-terminal", () => ["--", "/bin/sh", "-c", command]),
+            ("konsole", () => ["-e", "/bin/sh", "-c", command]),
+            ("xfce4-terminal", () => ["-x", "/bin/sh", "-c", command]),
+            ("kitty", () => ["/bin/sh", "-c", command]),
+            ("alacritty", () => ["-e", "/bin/sh", "-c", command]),
+            ("wezterm", () => ["start", "--", "/bin/sh", "-c", command]),
+            ("foot", () => ["/bin/sh", "-c", command]),
+            ("xterm", () => ["-e", "/bin/sh", "-c", command])
+        ];
+        foreach ((var name, Func<string[]> buildArgs) in terminals)
+        {
+            if (FindOnPath(name) is not { } path)
+            {
+                continue;
+            }
+
+            var psi = new ProcessStartInfo(path) { UseShellExecute = false };
+            foreach (var arg in buildArgs())
+            {
+                psi.ArgumentList.Add(arg);
+            }
+
+            return Start(psi);
+        }
+
+        return Strings.Terminal_NoEmulatorFound;
+    }
+
+    private static List<string> sshCliArgs(string target, string remoteCommand)
+    {
+        List<string> args = ["-t"];
+        var (host, port) = SplitPort(target);
+        if (port is not null)
+        {
+            args.Add("-p");
+            args.Add(port);
+        }
+
+        args.Add(host);
+        args.Add(remoteCommand);
+        return args;
+    }
+
+    private static string sshArguments(string target)
+    {
+        var (host, port) = SplitPort(target);
+        return (port is null ? string.Empty : "-p " + port + " ") + PosixShell.Quote(host);
+    }
+
+    private static (string Host, string? Port) SplitPort(string target)
+    {
+        // [user@]host:port; leave plain aliases and IPv6-like values alone.
+        var colon = target.LastIndexOf(':');
+        if (colon > 0 && target.IndexOf(':') == colon
+            && int.TryParse(target[(colon + 1)..], out var port) && port > 0)
+        {
+            return (target[..colon], port.ToString(System.Globalization.CultureInfo.InvariantCulture));
+        }
+
+        return (target, null);
+    }
+
+    private static string? Start(ProcessStartInfo psi)
+    {
         try
         {
             Process.Start(psi)?.Dispose();
